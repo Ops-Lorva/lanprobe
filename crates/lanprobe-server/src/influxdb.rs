@@ -41,6 +41,7 @@ impl InfluxClient {
         token: &str,
         host_tag: String,
         hub_cfg: &crate::hub::HubConfig,
+        source: Option<std::net::Ipv4Addr>,
     ) -> Self {
         Self {
             // 🔴 **Le même client que le battement de cœur**, épingle
@@ -49,7 +50,11 @@ impl InfluxClient {
             // jamais rien — le tampon grossissait en silence pendant que
             // l'interface annonçait « rattachée ». Passer la configuration
             // entière plutôt que des bouts rend cette divergence impossible.
-            http: crate::hub::http_client_pinned(hub_cfg),
+            //
+            // La contrainte d'interface vaut ici aussi : sans elle, une sonde
+            // pouvait mesurer un lien mort et livrer ses relevés par un lien
+            // sain.
+            http: crate::hub::http_client_pinned(hub_cfg, source),
             base_url: format!(
                 "{}/api/probes/{}/write",
                 hub_url.trim_end_matches('/'),
@@ -288,9 +293,19 @@ async fn hub_client(state: &AppState, key: &crate::secrets::SecretKey) -> Option
     } else {
         cfg.name.clone()
     };
+    // Une interface sans IPv4 : on ne construit pas de client plutôt que d'en
+    // faire un qui sortirait par ailleurs. L'appelant réessaiera au prochain
+    // changement d'interface, et le tampon garde les points en attendant.
+    let source = match crate::scheduler::resolve_src(state) {
+        Ok(source) => source,
+        Err(e) => {
+            tracing::warn!("export suspendu : {e}");
+            return None;
+        }
+    };
     tracing::info!("mesures envoyées au hub {} (sonde « {} »)", cfg.url, host_tag);
     Some(
-        InfluxClient::for_hub(&cfg.url, &cfg.probe_id, &token, host_tag, &cfg).await,
+        InfluxClient::for_hub(&cfg.url, &cfg.probe_id, &token, host_tag, &cfg, source).await,
     )
 }
 
@@ -364,13 +379,15 @@ async fn run_with(
     loop {
         tokio::select! {
             event = rx.recv() => match event {
-                // Le client porte l'adresse du hub, son jeton et son épingle :
-                // il est périmé dès que la configuration change.
-                Ok(event) if event.event == "config:update" => {
+                // ⚠️ Le client porte l'adresse source de l'interface : il est
+                // périmé dès qu'on change d'interface. Sans cette
+                // reconstruction, les mesures continuaient de partir par
+                // l'ancien lien — y compris après l'avoir débranché.
+                Ok(event) if event.event == "interface:selected" || event.event == "config:update" => {
                     match hub_client(&state, &key).await {
                         Some(fresh) => client = fresh,
                         None => tracing::warn!(
-                            "sonde détachée du hub : l'export attend, le tampon garde les points"
+                            "interface sans adresse source : l'export attend, le tampon garde les points"
                         ),
                     }
                 }
@@ -495,6 +512,7 @@ mod tests {
             "jeton",
             "Windows".into(),
             &crate::hub::HubConfig::default(),
+            None,
         )
         .await;
         assert_eq!(
@@ -703,32 +721,5 @@ mod tests {
         let event = make_event("unknown:event", json!({}));
         let points = event_to_points(&event, "testhost");
         assert!(points.is_empty());
-    }
-
-    #[tokio::test]
-    async fn the_export_does_not_wait_for_the_measured_interface() {
-        // L'envoi au hub est du trafic de contrôle : une interface mesurée
-        // sans IPv4 ne doit pas retenir le tampon.
-        let state = AppState::new_headless(std::sync::Arc::new(
-            crate::config::ConfigStore::load(std::env::temp_dir().join(format!(
-                "lanprobe-export-route-{}.json",
-                std::process::id()
-            ))),
-        ));
-        let key = crate::secrets::generate_key().unwrap();
-        let mut root = state.config.get();
-        root.as_object_mut().unwrap().insert(
-            "hub".into(),
-            json!({
-                "url": "http://127.0.0.1:9",
-                "probe_id": "sonde",
-                "token": crate::secrets::seal(&key, "jeton").unwrap(),
-                "name": "Macos",
-            }),
-        );
-        state.config.put(root).unwrap();
-        *state.selected_interface.lock().unwrap() = Some("interface-qui-nexiste-pas".into());
-
-        assert!(hub_client(&state, &key).await.is_some());
     }
 }

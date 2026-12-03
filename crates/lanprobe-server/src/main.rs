@@ -204,8 +204,8 @@ fn resolve_interface(
 /// Applique la désignation d'interface à l'état, et la retient si elle vient
 /// d'être demandée.
 ///
-/// ⚠️ **Avant tout démarrage de tâche.** Les mesures et le relevé d'IP
-/// publique se lient à cette interface : les laisser partir d'abord ferait
+/// ⚠️ **Avant tout démarrage de tâche.** Le battement, les mesures et le relevé
+/// d'IP publique se lient à cette interface : les laisser partir d'abord ferait
 /// sortir les premiers par la route par défaut, et une mesure prise par la
 /// mauvaise interface est pire qu'une mesure absente — elle a l'air normale.
 /// Même raison que côté graphique (f05b025), et le même emplacement en config.
@@ -401,8 +401,9 @@ async fn run(config_dir: PathBuf, interface: Option<&str>) -> Result<(), String>
     let state = bare_state(&config_dir)?;
     info!("dossier de configuration : {}", config_dir.display());
     // ⚠️ Ici, et pas plus bas : les tâches lancées ensuite se lient à cette
-    // interface. C'est le pendant headless de f05b025 — sans ça les premières
-    // mesures sortent par la route par défaut, venues du mauvais réseau.
+    // interface. C'est le pendant headless de f05b025 — sans ça le premier
+    // battement sort par la route par défaut, et le hub note « sonde vue à
+    // l'instant » sur la foi d'une mesure venue du mauvais réseau.
     select_interface(&state, interface)?;
 
     let cfg = hub::load(&state);
@@ -474,8 +475,9 @@ mod tests {
     #[test]
     fn a_stored_interface_is_reused_without_repeating_the_option() {
         // Le pendant headless de f05b025 : l'interface est relue au démarrage,
-        // avant qu'une seule tâche parte. Sans ça les premières mesures
-        // sortent par la route par défaut, venues du mauvais réseau.
+        // avant qu'une seule tâche parte. Sans ça le premier battement sort par
+        // la route par défaut, et le hub note « sonde vue à l'instant » sur la
+        // foi d'une mesure venue du mauvais réseau.
         let choice = resolve_interface(None, Some("utun3"), &dispo()).unwrap();
         assert_eq!(choice, InterfaceChoice::Selected("utun3".into()));
     }
