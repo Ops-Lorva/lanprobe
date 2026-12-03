@@ -111,17 +111,8 @@ pub async fn publish(state: &AppState, key: &SecretKey, report: ScanReport) {
         tracing::warn!("inventaire non publié : jeton local illisible");
         return;
     };
-    // Même contrainte d'interface que le reste du trafic de la sonde.
-    let source = match crate::scheduler::resolve_src(state) {
-        Ok(source) => source,
-        Err(e) => {
-            tracing::warn!("inventaire non publié : {e}");
-            return;
-        }
-    };
-
     let url = format!("{}/api/probes/{}/scans", cfg.url, cfg.probe_id);
-    let result = hub::http_client_pinned(&cfg, source)
+    let result = hub::http_client_pinned(&cfg)
         .post(&url)
         .bearer_auth(token)
         .json(&report)

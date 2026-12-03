@@ -377,6 +377,31 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Remplace la configuration par celle d'un client (la fenêtre de l'app),
+    /// et rend ce qui a été effectivement écrit.
+    ///
+    /// ⚠️ `selected_interface` n'appartient pas au client : la fenêtre renvoie
+    /// la configuration entière depuis une copie lue au démarrage, et y
+    /// remettait l'interface d'avant. Elle revenait au lancement suivant —
+    /// mesures et battement repartaient sur un lien que plus personne n'avait
+    /// choisi. La seule valeur qui fait foi est celle en mémoire.
+    pub fn put_client_config(&self, value: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut value = value;
+        let selected = self
+            .selected_interface
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "selected_interface".into(),
+                selected.map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+        }
+        self.config.put(value.clone())?;
+        Ok(value)
+    }
+
     /// Envoie un event JSON sur le bus partagé. Aucun effet si plus
     /// aucun abonné — on avale silencieusement l'erreur.
     pub fn emit(&self, event: &str, payload: serde_json::Value) {
@@ -458,5 +483,46 @@ mod discovery_tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].latency_ms, Some(6), "la latence mesurée a été perdue");
         assert_eq!(found[0].mac.as_deref(), Some("94:2a:6f:f2:fd:ed"));
+    }
+}
+
+#[cfg(test)]
+mod selected_interface_tests {
+    use super::*;
+
+    fn state(tag: &str) -> AppState {
+        AppState::new(Arc::new(ConfigStore::load(std::env::temp_dir().join(format!(
+            "lanprobe-state-{tag}-{}.json",
+            std::process::id()
+        )))))
+    }
+
+    #[test]
+    fn a_client_config_write_keeps_the_selected_interface() {
+        // La fenêtre réécrit la configuration entière depuis une copie lue au
+        // démarrage : sans garde, elle y remettait l'interface d'avant, qui
+        // revenait au lancement suivant.
+        let state = state("client-put");
+        *state.selected_interface.lock().unwrap() = Some("Wi-Fi".into());
+        let written = state
+            .put_client_config(serde_json::json!({
+                "selected_interface": "USB 10/100/1G/2.5G/5G LAN",
+                "scheduler": {},
+            }))
+            .unwrap();
+        assert_eq!(written["selected_interface"], "Wi-Fi");
+        assert_eq!(state.config.get()["selected_interface"], "Wi-Fi");
+        assert!(state.config.get().get("scheduler").is_some());
+    }
+
+    #[test]
+    fn a_client_config_write_without_selection_clears_a_stale_one() {
+        let state = state("client-put-none");
+        let written = state
+            .put_client_config(serde_json::json!({
+                "selected_interface": "USB 10/100/1G/2.5G/5G LAN",
+            }))
+            .unwrap();
+        assert_eq!(written["selected_interface"], serde_json::Value::Null);
     }
 }

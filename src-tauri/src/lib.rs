@@ -173,12 +173,10 @@ fn cmd_set_selected_interface(name: Option<String>, state: tauri::State<'_, Shar
     // ⚠️ Persisté côté BACKEND, et pas seulement dans le navigateur.
     //
     // Le choix d'interface n'était restauré que par la webview, au montage du
-    // Dashboard. Or le battement de cœur démarre AVANT que la webview soit
-    // prête : pendant cette fenêtre, `selected_interface` valait `None` et le
-    // battement sortait par la route par défaut — c'est-à-dire par un lien que
-    // l'utilisateur n'a pas choisi. Le hub enregistrait alors « sonde vue à
-    // l'instant » sur la foi d'un battement venu du mauvais réseau, puis plus
-    // rien. Techniquement vrai, et trompeur.
+    // Dashboard. Or les mesures planifiées démarrent AVANT que la webview soit
+    // prête : pendant cette fenêtre, `selected_interface` valait `None` et
+    // elles sortaient par la route par défaut — c'est-à-dire par un lien que
+    // l'utilisateur n'a pas choisi.
     let mut data = state.config.get();
     if let Some(obj) = data.as_object_mut() {
         obj.insert(
@@ -238,8 +236,8 @@ fn cmd_config_set(
     value: serde_json::Value,
     state: tauri::State<'_, SharedState>,
 ) -> Result<(), String> {
-    state.config.put(value.clone())?;
-    state.emit("config:update", value);
+    let written = state.put_client_config(value)?;
+    state.emit("config:update", written);
     Ok(())
 }
 
@@ -906,8 +904,8 @@ pub fn run() {
         lanprobe_server::config::default_config_path(&config_dir),
     ));
     let shared: SharedState = Arc::new(AppState::new(config));
-    // ⚠️ AVANT tout démarrage de tâche : le battement, les mesures et le relevé
-    // d'IP publique se lient à cette interface. Attendre que la webview la
+    // ⚠️ AVANT tout démarrage de tâche : les mesures et le relevé d'IP
+    // publique se lient à cette interface. Attendre que la webview la
     // restaure laisserait partir les premiers d'entre eux par la route par
     // défaut, et une mesure sortie par la mauvaise interface est pire qu'une
     // mesure absente — elle a l'air normale.

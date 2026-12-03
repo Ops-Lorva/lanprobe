@@ -971,11 +971,7 @@ pub async fn enroll(
         site,
         name: (!name.is_empty()).then_some(name),
     };
-    // L'enrôlement suit la même règle que le reste : s'enrôler par un lien
-    // pour mesurer par un autre donnerait une sonde qui joint son hub à
-    // l'installation et plus jamais après.
-    let source = crate::scheduler::resolve_src(state)?;
-    let response = http_client(allow_self_signed, pin, source)
+    let response = http_client(allow_self_signed, pin)
         .post(format!("{hub_url}/api/probes/enroll"))
         .json(&body)
         .timeout(Duration::from_secs(20))
@@ -1068,8 +1064,7 @@ pub async fn upload_config(
         return Err("sonde non rattachée".into());
     }
     let token = secrets::open(key, &cfg.token)?;
-    let source = crate::scheduler::resolve_src(state)?;
-    let response = http_client_pinned(&cfg, source)
+    let response = http_client_pinned(&cfg)
         .post(format!("{}/api/probes/{}/config", cfg.url, cfg.probe_id))
         .bearer_auth(token)
         .json(&config)
@@ -1413,13 +1408,7 @@ async fn beat(
     let identity = network_identity(state);
     refresh_public_ip(public_ip, &identity, forced_public_ip, Instant::now()).await;
 
-    // ⚠️ Une interface sélectionnée sans IPv4 fait échouer le battement plutôt
-    // que de le laisser sortir ailleurs. C'est voulu : la sonde doit alors
-    // apparaître « sans nouvelles », parce que c'est la vérité de l'interface
-    // qu'on observe.
-    let source = crate::scheduler::resolve_src(state).map_err(BeatError::Transient)?;
-
-    let response = http_client_pinned(config, source)
+    let response = http_client_pinned(config)
         .post(format!(
             "{}/api/probes/{}/heartbeat",
             config.url, config.probe_id
@@ -1606,28 +1595,21 @@ fn cause_chain(error: &reqwest::Error) -> String {
 /// peut se faire passer pour le hub et le récupérer. Elle n'est levée que si
 /// l'utilisateur a explicitement déclaré héberger un hub auto-signé — un choix
 /// qu'il pose lui-même, pas un défaut qu'il subit.
-/// Client HTTP vers le hub, **lié à l'interface sélectionnée**.
+/// Client HTTP vers le hub, **par la route du système**.
 ///
-/// ⚠️ `local_address` n'est pas un détail de confort : sans elle, le battement
-/// de cœur sortait par la route par défaut. Une sonde dont l'interface mesurée
-/// n'avait plus internet restait donc verte dans le parc, parce que sa ligne
-/// de vie empruntait un autre lien. Le hub affirmait « en ligne » pour une
-/// interface qu'aucun paquet n'avait traversée.
+/// ⚠️ Pas d'adresse source imposée : enrôlement, battement, envoi des mesures
+/// et sauvegardes sont du trafic de contrôle, pas des mesures. Liés à
+/// l'interface mesurée, ils restaient accrochés à un adaptateur débranché :
+/// le hub ne recevait plus rien et le tampon gonflait. L'état de l'interface
+/// mesurée remonte au hub par le contenu du battement (interface, adresses,
+/// passerelle, verdict internet), pas par le chemin qu'il emprunte.
 ///
-/// `source` à `None` = aucune interface sélectionnée : on laisse le système
-/// router, ce qui est le comportement attendu quand rien n'est imposé.
-/// Même client, exposé pour la publication d'inventaire : elle doit suivre
-/// exactement les mêmes règles de certificat et d'interface que le battement.
-/// Client HTTP pour un hub donné, épingle comprise.
-pub fn http_client_pinned(cfg: &HubConfig, source: Option<std::net::Ipv4Addr>) -> reqwest::Client {
-    http_client(cfg.allow_self_signed, &cfg.hub_cert_sha256, source)
+/// Même client pour tout le trafic vers le hub : mêmes règles de certificat.
+pub fn http_client_pinned(cfg: &HubConfig) -> reqwest::Client {
+    http_client(cfg.allow_self_signed, &cfg.hub_cert_sha256)
 }
 
-fn http_client(
-    allow_self_signed: bool,
-    pin: &str,
-    source: Option<std::net::Ipv4Addr>,
-) -> reqwest::Client {
+fn http_client(allow_self_signed: bool, pin: &str) -> reqwest::Client {
     let builder = reqwest::Client::builder();
     // Ordre volontaire : l'ancien réglage l'emporte. Une sonde déjà déployée
     // qui le porte doit continuer de fonctionner à la lettre après la mise à
@@ -1639,10 +1621,6 @@ fn http_client(
         builder.use_preconfigured_tls(crate::tls_pin::pinned_tls_config(pin.trim()))
     } else {
         builder
-    };
-    let builder = match source {
-        Some(ip) => builder.local_address(std::net::IpAddr::V4(ip)),
-        None => builder,
     };
     builder.build().unwrap_or_default()
 }
@@ -2520,5 +2498,53 @@ mod tests {
             older.token_version <= current.influx.token_version,
             "la version antérieure doit être ignorée"
         );
+    }
+
+    // ── Le trafic vers le hub suit la route du système ─────────────────
+
+    /// Sonde rattachée à un hub qui ne répond pas (port fermé en local), dont
+    /// l'interface choisie n'a pas d'IPv4.
+    fn enrolled_on_a_dead_interface(tag: &str) -> (AppState, SecretKey, HubConfig) {
+        let state = state(tag);
+        let key = secrets::generate_key().unwrap();
+        let config = HubConfig {
+            url: "http://127.0.0.1:9".into(),
+            probe_id: "sonde".into(),
+            token: secrets::seal(&key, "jeton").unwrap(),
+            name: "Macos".into(),
+            ..HubConfig::default()
+        };
+        save(&state, &config).unwrap();
+        *state.selected_interface.lock().unwrap() = Some("interface-qui-nexiste-pas".into());
+        (state, key, config)
+    }
+
+    #[tokio::test]
+    async fn the_heartbeat_does_not_depend_on_the_measured_interface() {
+        // Le battement est du trafic de contrôle : il passe par la route du
+        // système. Lié à l'interface mesurée, il restait accroché à un
+        // adaptateur débranché et le tampon ne partait plus.
+        let (state, key, config) = enrolled_on_a_dead_interface("beat-route");
+        let err = beat(
+            &state,
+            &key,
+            &config,
+            &WriteStatus::default(),
+            &PublicIpCache::default(),
+            false,
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.message().contains("interface-qui-nexiste-pas"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_config_backup_does_not_depend_on_the_measured_interface() {
+        let (state, key, _) = enrolled_on_a_dead_interface("upload-route");
+        let err = upload_config(&state, &key, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(!err.contains("interface-qui-nexiste-pas"), "{err}");
     }
 }

@@ -736,11 +736,10 @@ async fn run_portscan_task(state: AppState, interval_min: u64, targets: Vec<Stri
 /// prise sur le mauvais réseau.
 /// Adresse source imposée par l'interface sélectionnée.
 ///
-/// ⚠️ **Tout** le trafic de la sonde passe par cette adresse — mesures comme
-/// battement de cœur. C'est une décision du propriétaire : on peut avoir
+/// ⚠️ **Toutes les mesures** passent par cette adresse : on peut avoir
 /// internet sur `eth1` et pas sur `eth0`, et `eth0` est justement celui qu'on
-/// cherche à éprouver. Une ligne de vie qui sortirait par l'autre lien
-/// affirmerait que tout va bien sur une interface qu'elle n'a jamais empruntée.
+/// cherche à éprouver. Le trafic vers le hub, lui, n'y passe pas : c'est du
+/// contrôle, il suit la route du système (voir `hub::http_client_pinned`).
 ///
 /// `Err` quand une interface est choisie mais n'a pas d'IPv4 : il n'y a alors
 /// pas de source légitime, et il vaut mieux échouer que sortir par ailleurs.
@@ -975,11 +974,9 @@ mod tests {
 
     #[test]
     fn an_interface_without_an_address_fails_instead_of_falling_back() {
-        // ⚠️ Le cœur de la règle : tout le trafic de la sonde — mesures ET
-        // battement de cœur — passe par l'interface choisie. Retomber sur la
-        // route par défaut ferait mesurer un lien et répondre par un autre,
-        // et le hub affirmerait « en ligne » pour une interface qu'aucun
-        // paquet n'a traversée.
+        // ⚠️ Le cœur de la règle : toutes les mesures passent par
+        // l'interface choisie. Retomber sur la route par défaut ferait
+        // mesurer un autre lien que celui qu'on observe.
         let err = resolve_src(&state_on(Some("interface-qui-nexiste-pas"))).unwrap_err();
         assert!(err.contains("interface-qui-nexiste-pas"), "{err}");
     }
