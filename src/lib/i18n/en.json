@@ -461,6 +461,7 @@
       "attached_to": "Attached to {site}",
       "last_beat": "last heartbeat {at}",
       "since_min": "for {n} min",
+      "last_attempt": "last attempt {at}",
       "retype": "Type again"
     },
     "tabs": {

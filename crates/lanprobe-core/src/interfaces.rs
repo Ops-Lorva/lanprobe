@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
 use super::proc::sync_cmd;
+#[cfg(target_os = "macos")]
+use super::proc::output_within;
+
+/// Délai accordé à `networksetup` : il répond en quelques dizaines de
+/// millisecondes, mais peut rester pendu sur un adaptateur débranché.
+#[cfg(target_os = "macos")]
+const NETWORKSETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct InterfaceDetails {
@@ -33,7 +40,7 @@ pub struct InterfaceDetails {
 /// parsant `networksetup -listallhardwareports`.
 #[cfg(target_os = "macos")]
 pub fn bsd_name_for_service(service: &str) -> Option<String> {
-    let text = sync_cmd("networksetup").arg("-listallhardwareports").output()
+    let text = output_within(sync_cmd("networksetup").arg("-listallhardwareports"), NETWORKSETUP_TIMEOUT)
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     let mut current_port: Option<String> = None;
@@ -350,7 +357,7 @@ fn macos_links_up(ifconfig: &str) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 fn get_details_macos(name: &str) -> InterfaceDetails {
-    let text = sync_cmd("networksetup").args(["-getinfo", name]).output()
+    let text = output_within(sync_cmd("networksetup").args(["-getinfo", name]), NETWORKSETUP_TIMEOUT)
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     // ⚠️ `is_up` et `admin_up` restent EN DUR ici, exactement comme avant :
@@ -380,7 +387,7 @@ fn get_details_macos(name: &str) -> InterfaceDetails {
             d.dhcp_enabled = true;
         }
     }
-    let dns_text = sync_cmd("networksetup").args(["-getdnsservers", name]).output()
+    let dns_text = output_within(sync_cmd("networksetup").args(["-getdnsservers", name]), NETWORKSETUP_TIMEOUT)
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     for line in dns_text.lines() {

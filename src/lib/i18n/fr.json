@@ -461,6 +461,7 @@
       "attached_to": "Rattachée à {site}",
       "last_beat": "dernier battement {at}",
       "since_min": "depuis {n} min",
+      "last_attempt": "dernier essai {at}",
       "retype": "Ressaisir"
     },
     "tabs": {

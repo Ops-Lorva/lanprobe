@@ -461,6 +461,7 @@
       "attached_to": "Vinculada a {site}",
       "last_beat": "último latido {at}",
       "since_min": "desde hace {n} min",
+      "last_attempt": "último intento {at}",
       "retype": "Volver a escribir"
     },
     "tabs": {

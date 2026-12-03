@@ -794,6 +794,7 @@ fn cmd_hub_status(state: tauri::State<'_, SharedState>) -> serde_json::Value {
         // deviner la différence depuis le seul message, et l'annoncer comme
         // une panne réseau envoie chercher là où il n'y a rien.
         "refused_status": live.refused_status,
+        "last_attempt_at": live.last_attempt_at,
     })
 }
 

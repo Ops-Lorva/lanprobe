@@ -54,6 +54,7 @@ export interface HubStatus {
   last_error: string | null;
   buffered_points: number;
   refused_status: number | null;
+  last_attempt_at?: number | null;
 }
 
 /**

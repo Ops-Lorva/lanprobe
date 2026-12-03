@@ -1185,6 +1185,10 @@ pub struct HubSnapshot {
     /// panne réseau qui n'existe pas. Le code de retour est la seule chose qui
     /// dise de quel côté regarder.
     pub refused_status: Option<u16>,
+    /// Horodatage UNIX du dernier battement **tenté**, réussi ou non. Sans
+    /// lui, un battement bloqué et un battement qui échoue se lisent pareil :
+    /// une erreur figée depuis des jours.
+    pub last_attempt_at: Option<i64>,
 }
 
 /// État partagé entre la boucle de battement et l'interface.
@@ -1210,6 +1214,7 @@ impl HubStatus {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.state = HubState::Ok;
         g.last_beat_at = Some(at);
+        g.last_attempt_at = Some(unix_now().max(at));
         g.last_error = None;
         g.refused_status = None;
         g.buffered_points = buffered_points;
@@ -1226,6 +1231,7 @@ impl HubStatus {
             _ => HubState::Degraded,
         };
         g.last_error = Some(error.message().to_string());
+        g.last_attempt_at = Some(unix_now());
         // Toujours réécrit, jamais accumulé : un refus remplacé par une vraie
         // coupure ne doit pas laisser « refusé 403 » sur un lien bien mort.
         g.refused_status = error.http_status();
@@ -1323,6 +1329,9 @@ impl WriteStatus {
 /// que le hub renvoie.
 pub async fn run(state: AppState, key: SecretKey, status: Arc<WriteStatus>) {
     let mut backoff = Duration::from_secs(5);
+    // Écouté AVANT le premier battement : un changement d'interface survenu
+    // entre-temps ne doit pas se perdre.
+    let mut events = state.events.subscribe();
     // Vit aussi longtemps que la boucle : c'est ce qui fait qu'on n'appelle
     // pas le service d'IP publique à chaque battement.
     let public_ip = PublicIpCache::default();
@@ -1382,14 +1391,45 @@ pub async fn run(state: AppState, key: SecretKey, status: Arc<WriteStatus>) {
                     tracing::info!("hub : commande {} — {}", command.id, command.kind);
                     pending_acks.push(crate::commands::execute(&state, command).await);
                 }
-                tokio::time::sleep(interval).await;
+                if pause(&mut events, interval).await {
+                    backoff = Duration::from_secs(5);
+                }
             }
             Err(e) => {
                 state.hub.record_failure(&e, buffered_points);
                 tracing::warn!("hub : battement de cœur échoué ({e}) — nouvelle tentative dans {backoff:?}");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                if pause(&mut events, backoff).await {
+                    backoff = Duration::from_secs(5);
+                } else {
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
             }
+        }
+    }
+}
+
+/// Attend `duration`, ou moins si l'interface choisie change. Rend `true`
+/// quand c'est le changement qui a réveillé.
+///
+/// ⚠️ Le battement se lie à l'interface choisie. Passer de l'adaptateur USB au
+/// Wi-Fi laissait la boucle dormir jusqu'à cinq minutes sur son repli, et
+/// l'écran accusait toujours l'USB : le changement doit s'appliquer au
+/// battement suivant, tout de suite.
+async fn pause(events: &mut tokio::sync::broadcast::Receiver<crate::state::BroadcastEvent>, duration: Duration) -> bool {
+    let sleep = tokio::time::sleep(duration);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return false,
+            event = events.recv() => match event {
+                Ok(event) if event.event == "interface:selected" => return true,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                // Plus d'émetteur : rien ne viendra réveiller, on dort jusqu'au bout.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    (&mut sleep).await;
+                    return false;
+                }
+            },
         }
     }
 }
@@ -1410,14 +1450,27 @@ async fn beat(
     let token = secrets::open(key, &config.token).map_err(BeatError::Unrecoverable)?;
     let (buffered_points, last_write_ok) = status.read();
 
-    let identity = network_identity(state);
+    // Hors du fil async : relever l'interface lance des commandes système
+    // (`networksetup` sur macOS) qui peuvent prendre plusieurs secondes.
+    let identity = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || network_identity(&state))
+            .await
+            .unwrap_or_default()
+    };
     refresh_public_ip(public_ip, &identity, forced_public_ip, Instant::now()).await;
 
     // ⚠️ Une interface sélectionnée sans IPv4 fait échouer le battement plutôt
     // que de le laisser sortir ailleurs. C'est voulu : la sonde doit alors
     // apparaître « sans nouvelles », parce que c'est la vérité de l'interface
     // qu'on observe.
-    let source = crate::scheduler::resolve_src(state).map_err(BeatError::Transient)?;
+    let source = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || crate::scheduler::resolve_src(&state))
+            .await
+            .map_err(|e| BeatError::Transient(e.to_string()))?
+            .map_err(BeatError::Transient)?
+    };
 
     let response = http_client_pinned(config, source)
         .post(format!(
@@ -2520,5 +2573,60 @@ mod tests {
             older.token_version <= current.influx.token_version,
             "la version antérieure doit être ignorée"
         );
+    }
+
+    // ── Changement d'interface ─────────────────────────────────────────
+
+    #[test]
+    fn every_attempt_is_dated_not_only_successes() {
+        // Sans date d'essai, un battement bloqué et un battement qui échoue
+        // toutes les cinq minutes affichent le même écran figé.
+        let status = HubStatus::default();
+        status.record_failure(&BeatError::Transient("hub injoignable".into()), 0);
+        let first = status.snapshot().last_attempt_at.expect("essai daté");
+        assert!(first > 0);
+        status.record_success(0, 1_000);
+        assert!(status.snapshot().last_attempt_at.unwrap() >= first);
+    }
+
+    #[tokio::test]
+    async fn a_new_interface_is_used_by_the_very_next_beat() {
+        // Le cas constaté : passage de l'adaptateur USB au Wi-Fi dans l'app,
+        // et le statut du hub accusait encore l'USB — la boucle dormait sur
+        // son repli sans savoir que l'interface avait changé.
+        let state = state("beat-wakes-on-interface");
+        let key = secrets::generate_key().unwrap();
+        save(
+            &state,
+            &HubConfig {
+                url: "http://127.0.0.1:9".into(),
+                probe_id: "sonde".into(),
+                token: secrets::seal(&key, "jeton").unwrap(),
+                ..HubConfig::default()
+            },
+        )
+        .unwrap();
+        *state.selected_interface.lock().unwrap() = Some("usb-debranche".into());
+        let task = tokio::spawn(run(state.clone(), key, Arc::new(WriteStatus::default())));
+
+        let error = || state.hub.snapshot().last_error.unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !error().contains("usb-debranche") {
+            assert!(Instant::now() < deadline, "premier battement jamais tenté");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Une autre interface absente : le battement reste hors réseau, et
+        // l'erreur dit laquelle il a visée.
+        *state.selected_interface.lock().unwrap() = Some("wifi".into());
+        state.emit("interface:selected", serde_json::json!({ "name": "wifi" }));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while error().contains("usb-debranche") {
+            assert!(Instant::now() < deadline, "toujours sur l'ancienne : {}", error());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(error().contains("« wifi »"), "{}", error());
+        task.abort();
     }
 }

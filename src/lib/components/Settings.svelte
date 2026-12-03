@@ -119,6 +119,8 @@
   const liveMark = $derived(hubMark(live));
   const sinceMin = $derived(live.last_beat_at ? Math.max(1, Math.round((Date.now() / 1000 - live.last_beat_at) / 60)) : null);
   const beatAt = $derived(live.last_beat_at ? new Date(live.last_beat_at * 1000).toLocaleTimeString(lang) : null);
+  // Un statut figé ne se voit qu'à la date du dernier essai.
+  const attemptAt = $derived(live.last_attempt_at ? new Date(live.last_attempt_at * 1000).toLocaleTimeString(lang) : null);
 
   async function connectHub(pin: string = '') {
     hubError = '';
@@ -417,6 +419,7 @@
         label={live.state === 'ok' && hub.site ? $_('settings.hub.attached_to', { values: { site: hub.site } }) : undefined} />
       {#if live.state === 'ok' && beatAt}<span class="muted">{$_('settings.hub.last_beat', { values: { at: beatAt } })}</span>{/if}
       {#if live.state === 'degraded' && sinceMin}<span class="muted">{$_('settings.hub.since_min', { values: { n: sinceMin } })}</span>{/if}
+      {#if live.state !== 'ok' && attemptAt}<span class="muted">{$_('settings.hub.last_attempt', { values: { at: attemptAt } })}</span>{/if}
       {#if live.buffered_points > 0}<span class="muted">{$_('dashboard.hub_buffered', { values: { n: live.buffered_points } })}</span>{/if}
     </div>
     {#if live.last_error && live.state !== 'ok'}<p class="hint m">{live.last_error}</p>{/if}

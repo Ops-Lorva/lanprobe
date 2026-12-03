@@ -280,6 +280,12 @@ fn event_to_points(event: &BroadcastEvent, host: &str) -> Vec<String> {
     }
 }
 
+/// Événements qui périment le client d'envoi : il porte l'adresse du hub, son
+/// jeton, son épingle — et l'adresse source de l'interface choisie.
+fn rebuilds_client(event: &str) -> bool {
+    event == "interface:selected" || event == "config:update"
+}
+
 async fn hub_client(state: &AppState, key: &crate::secrets::SecretKey) -> Option<InfluxClient> {
     let cfg = crate::hub::load(state);
     if !cfg.is_enrolled() {
@@ -383,7 +389,7 @@ async fn run_with(
                 // périmé dès qu'on change d'interface. Sans cette
                 // reconstruction, les mesures continuaient de partir par
                 // l'ancien lien — y compris après l'avoir débranché.
-                Ok(event) if event.event == "interface:selected" || event.event == "config:update" => {
+                Ok(event) if rebuilds_client(&event.event) => {
                     match hub_client(&state, &key).await {
                         Some(fresh) => client = fresh,
                         None => tracing::warn!(
@@ -464,7 +470,11 @@ pub async fn run(
             return;
         }
         match rx.recv().await {
-            Ok(event) if event.event == "config:update" => continue,
+            // ⚠️ `interface:selected` aussi : un client refusé faute d'IPv4
+            // n'attendait qu'un `config:update`, et changer d'interface dans
+            // l'app ne relançait pas l'envoi — le tampon gonflait jusqu'au
+            // redémarrage.
+            Ok(event) if rebuilds_client(&event.event) => continue,
             Ok(event) => {
                 // Pas encore de nom de sonde : `host=` sera réécrit par le hub
                 // à la réception, qui étiquette de toute façon chaque point.
@@ -721,5 +731,15 @@ mod tests {
         let event = make_event("unknown:event", json!({}));
         let points = event_to_points(&event, "testhost");
         assert!(points.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_interface_rebuilds_the_hub_client() {
+        // L'export qui n'avait pas pu partir (interface sans IPv4) n'attendait
+        // qu'un `config:update` : changer d'interface dans l'app ne le
+        // réveillait pas, et le tampon gonflait jusqu'au redémarrage.
+        assert!(rebuilds_client("interface:selected"));
+        assert!(rebuilds_client("config:update"));
+        assert!(!rebuilds_client("ping:result"));
     }
 }
