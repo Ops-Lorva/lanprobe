@@ -138,7 +138,14 @@ pub fn build_router(state: AppState) -> Router {
             // La limite par défaut d'axum (2 Mio) laissait une sonde déjà
             // déployée renvoyer son tampon plein en 413 pour toujours : voir
             // `MAX_WRITE_BYTES`. Les routes voisines gardent les 2 Mio.
-            post(write_metrics).layer(axum::extract::DefaultBodyLimit::max(MAX_WRITE_BYTES)),
+            //
+            // Les places « gros corps » sont propres à ce routeur, pas
+            // globales au processus : deux hubs dans les tests ne se les
+            // disputent pas.
+            post(write_metrics).layer((
+                axum::extract::DefaultBodyLimit::max(MAX_WRITE_BYTES),
+                Extension(BigWrites(Arc::new(tokio::sync::Semaphore::new(BIG_WRITE_SLOTS)))),
+            )),
         )
         .route("/api/probes/{id}/heartbeat", post(heartbeat))
         .route("/api/probes/{id}/scans", post(publish_scan))
@@ -3547,15 +3554,40 @@ struct HeartbeatBody {
 /// sondes à jour, elles, envoient des lots de 512 Kio au plus.
 const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Au-delà, un corps compte comme « gros » et passe par `BIG_WRITES`.
+/// Au-delà, un corps compte comme « gros » et passe par `BigWrites`. En deçà
+/// — le cas normal : une sonde à jour envoie 512 Kio au plus, un battement
+/// quelques Kio — il ne fait **jamais** la queue derrière les gros.
 const BIG_WRITE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Gros corps lus en même temps. Chacun coûte jusqu'à `MAX_WRITE_BYTES` de
-/// mémoire : après une panne du hub, toutes les sondes d'un parc reviennent
-/// à la même minute avec un tampon plein. Deux à la fois bornent la pointe à
-/// ~70 Mo ; les autres attendent leur tour — au pire leur requête expire et
-/// elles réessaient au tour suivant, sans rien perdre.
-static BIG_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Gros corps lus en même temps. Mesuré en recette : un seul corps de 32 Mio
+/// fait monter le hub de ~75 Mio, et vingt envois simultanés plafonnent à
+/// ~212 Mio grâce à cette file. Après une panne du hub, toutes les sondes d'un
+/// parc reviennent à la même minute avec un tampon plein : les autres
+/// attendent leur tour, au plus `BIG_WRITE_WAIT`.
+const BIG_WRITE_SLOTS: usize = 2;
+
+/// Places « gros corps » de la route `/write`.
+#[derive(Clone)]
+struct BigWrites(Arc<tokio::sync::Semaphore>);
+
+/// Attente maximale d'une place « gros corps ». Au-delà : `503`, la sonde
+/// garde son lot et réessaie.
+const BIG_WRITE_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(30)
+};
+
+/// Délai de lecture d'un corps entier. 🔴 Sans lui, deux connexions
+/// authentifiées à 1 octet/s tenaient les deux places indéfiniment, et
+/// bloquaient les écritures des autres sondes. 32 Mio en 60 s, c'est ~4,5
+/// Mbit/s : une sonde ancienne plus lente expire de toute façon chez elle au
+/// bout de 10 s. Au-delà : `408`, et la place est rendue.
+const BODY_READ_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(2)
+} else {
+    std::time::Duration::from_secs(60)
+};
 
 /// Taille d'un morceau relayé vers Influx, avant étiquetage. Influx 2 refuse
 /// un corps au-delà de 25 Mo (`http-max-body-size`) et lui laisse 10 s :
@@ -3608,20 +3640,30 @@ async fn write_metrics(
     if let Err(e) = state.db.authenticate_probe(&id, &token) {
         return error_response(e);
     }
-    let declared = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
+    // La taille annoncée : `Content-Length`, que hyper reporte dans
+    // l'indication de taille du corps. Un corps découpé (`chunked`) n'en a pas.
+    let declared = axum::body::HttpBody::size_hint(request.body()).exact();
     // Sans longueur annoncée, on suppose le pire.
     let _permit = if declared.is_none_or(|n| n > BIG_WRITE_BYTES) {
-        BIG_WRITES.acquire().await.ok()
+        let Some(slots) = request.extensions().get::<BigWrites>().cloned() else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "file d'écriture absente");
+        };
+        match tokio::time::timeout(BIG_WRITE_WAIT, slots.0.acquire_owned()).await {
+            Ok(Ok(permit)) => Some(permit),
+            _ => {
+                tracing::warn!(
+                    "écriture de la sonde {id} différée : {BIG_WRITE_SLOTS} gros lots déjà en lecture"
+                );
+                return fail(StatusCode::SERVICE_UNAVAILABLE, "hub occupé, réessayer");
+            }
+        }
     } else {
         None
     };
-    let body = match String::from_request(request, &state).await {
-        Ok(body) => body,
-        Err(rejection) => {
+    let read = tokio::time::timeout(BODY_READ_TIMEOUT, String::from_request(request, &state));
+    let body = match read.await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => {
             if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                 // Une sonde à jour n'arrive jamais ici : c'est une sonde
                 // ancienne, ou autre chose qu'une sonde. Le dire, avec de
@@ -3632,6 +3674,14 @@ async fn write_metrics(
                 );
             }
             return rejection.into_response();
+        }
+        Err(_) => {
+            tracing::warn!(
+                "écriture de la sonde {id} abandonnée : corps de {} non reçu en {} s",
+                declared.map_or("taille inconnue".to_string(), |n| format!("{n} octets")),
+                BODY_READ_TIMEOUT.as_secs()
+            );
+            return fail(StatusCode::REQUEST_TIMEOUT, "corps reçu trop lentement");
         }
     };
     if body.trim().is_empty() {
@@ -12792,6 +12842,81 @@ mod tests {
         assert!(writes.len() > 1, "{} écriture(s) vers Influx", writes.len());
         assert_eq!(writes.iter().map(|(_, _, b)| b.lines().count()).sum::<usize>(), lines);
         assert!(writes.iter().all(|(_, _, b)| b.contains(",probe_id=")));
+    }
+
+    /// Une écriture qui annonce `annonce` octets, n'en livre qu'un, puis plus
+    /// rien : une connexion authentifiée au goutte-à-goutte. Le flux rendu
+    /// doit vivre aussi longtemps que la requête, sinon le corps se termine.
+    async fn slow_write_request(
+        probe_id: &str,
+        token: &str,
+        annonce: usize,
+    ) -> (Request<Body>, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"p").await.unwrap();
+        let body = Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+        let mut request = write_request(probe_id, token, body);
+        request
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, annonce.to_string().parse().unwrap());
+        (request, writer)
+    }
+
+    #[tokio::test]
+    async fn a_slow_body_is_cut_off_and_never_blocks_a_normal_write() {
+        // Mesuré en recette : deux connexions à 1 octet/s tenaient les deux
+        // places « gros corps » indéfiniment, et bloquaient les écritures.
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let (slow_a, _keep_a) = slow_write_request(&probe_id, &token, 3_000_000).await;
+        let (slow_b, _keep_b) = slow_write_request(&probe_id, &token, 3_000_000).await;
+
+        let normal = async {
+            // Laisser les deux lents prendre leur place d'abord.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            h.call(write_request(&probe_id, &token, Body::from(lot_de(100_000)))).await
+        };
+        let ((a, _, _), (b, _, _), (normal, json, _)) =
+            tokio::join!(h.call(slow_a), h.call(slow_b), normal);
+
+        assert_eq!((a, b), (StatusCode::REQUEST_TIMEOUT, StatusCode::REQUEST_TIMEOUT));
+        // Mis en file, le petit corps aurait attendu une place tenue 2 s par
+        // les lents, au-delà de l'attente permise (1 s) : il aurait reçu 503.
+        // Pas de mesure de durée ici : elle dépend de la charge de la machine.
+        assert_eq!(normal, StatusCode::OK, "{json}");
+
+        // Les places sont rendues : un gros corps passe ensuite.
+        let (status, json, _) = h
+            .call(write_request(&probe_id, &token, Body::from(lot_de(3_000_000))))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    #[tokio::test]
+    async fn at_most_two_big_bodies_are_read_at_once() {
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let (a, _ka) = slow_write_request(&probe_id, &token, 3_000_000).await;
+        let (b, _kb) = slow_write_request(&probe_id, &token, 3_000_000).await;
+        let (c, _kc) = slow_write_request(&probe_id, &token, 3_000_000).await;
+
+        let ((a, _, _), (b, _, _), (c, _, _)) = tokio::join!(h.call(a), h.call(b), h.call(c));
+
+        // Deux sont lus (et coupés faute de corps), le troisième n'obtient
+        // jamais de place : « hub occupé », que la sonde réessaiera.
+        let mut statuses = vec![a, b, c];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            vec![
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::REQUEST_TIMEOUT,
+                StatusCode::SERVICE_UNAVAILABLE
+            ]
+        );
     }
 
     #[tokio::test]

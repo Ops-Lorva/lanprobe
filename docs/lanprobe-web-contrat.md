@@ -43,12 +43,27 @@ La route `/write` accepte un corps jusqu'à `MAX_WRITE_BYTES` = 32 Mio — elle
 seule, les autres gardent les 2 Mio d'axum. C'est ce qu'il faut pour qu'une
 sonde jusqu'à la 2.4.11, qui envoie **tout** son tampon d'un coup (100 000
 points, ~10 Mo, 20 Mo au pire réaliste), finisse par le vider : à 2 Mio elle
-recevait un `413` chaque minute, pour toujours. Le jeton est contrôlé **avant**
-de lire le corps, deux gros corps au plus sont lus à la fois, et le hub relaie
-vers Influx par morceaux d'1 Mio (Influx refuse au-delà de 25 Mo). Un `413`
-au-delà de la limite est journalisé avec l'identifiant de la sonde et la
-taille annoncée. Les sondes à jour, elles, découpent leur tampon (§5) et
-n'approchent jamais cette limite.
+recevait un `413` chaque minute, pour toujours. Un `413` au-delà de la limite
+est journalisé avec l'identifiant de la sonde et la taille annoncée. Les
+sondes à jour, elles, découpent leur tampon (§5) et n'approchent jamais cette
+limite.
+
+Ce que le hub fait d'un gros corps, et les réponses qui en découlent :
+
+| Étape | Règle | Réponse si elle échoue |
+|---|---|---|
+| Jeton | contrôlé **avant** de lire le corps : un inconnu ne fait rien lire | `401` |
+| File | un corps de plus de 2 Mio (ou sans longueur annoncée) attend l'une des **deux** places « gros corps », 30 s au plus ; un corps plus petit — le cas normal — ne fait **jamais** la queue | `503`, la sonde réessaie |
+| Lecture | le corps entier doit arriver en **60 s** ; sinon la place est rendue | `408` |
+| Relais | vers Influx par morceaux d'1 Mio (Influx refuse au-delà de 25 Mo) | `502` |
+
+Mémoire mesurée : ~75 Mio pour un corps de 32 Mio, ~212 Mio pour vingt envois
+simultanés, que la file plafonne.
+
+⚠️ **Un `502` peut survenir après une écriture partielle** : les morceaux
+relayés avant la panne sont déjà dans Influx. La sonde rejoue alors le lot
+entier, et c'est sans conséquence : le rejeu est **idempotent**, Influx
+écrasant un point de mêmes mesure, étiquettes et horodatage.
 
 **Pourquoi le battement de cœur reste un flux à part.** Les mesures ne disent
 rien d'une sonde éteinte : « rien » ressemble exactement à « tout va bien »
@@ -905,18 +920,32 @@ Cinq propriétés le tiennent, et elles sont **acquises** :
    secondes. 🔴 Avant la correction, le lot était **tout** le tampon : au-delà
    de ~2 Mo, le hub le refusait en `413` et la sonde le renvoyait à l'identique
    chaque minute — le tampon ne se vidait plus jamais.
-7. **Un `413` allège le lot, il ne le répète pas.** Un lot de plusieurs points
+7. **Un `413` allège le lot, il ne le répète pas — mais seulement s'il tient à
+   la taille.** Un lot de plusieurs points de plus de `TOO_LARGE_FLOOR` = 64 Kio
    refusé comme trop volumineux est retenté à la seconde suivante deux fois
-   plus petit (la borne ne remonte pas avant le redémarrage), sans repli et sans
-   rien retirer. Un point **seul** refusé est retenté
-   `MAX_TOO_LARGE_REFUSALS` = 3 fois, avec repli, puis **écarté** avec un
-   avertissement au journal (taille et début de la ligne) : il bloquerait sinon
-   toute la file derrière lui. Jamais un lot entier n'est écarté.
+   plus petit, sans repli et sans rien retirer. La borne remonte par
+   doublements après dix lots réussis d'affilée, jusqu'à 512 Kio, mais ne
+   retente une taille déjà refusée qu'après dix minutes : au pire six refus par
+   heure contre une limite fixe, et une limite levée est retrouvée sans
+   redémarrer.
+8. **Un `413` sur un petit corps est une panne, pas une taille.** À 64 Kio ou
+   moins — un point fait 100 à 200 octets, aucune limite sensée ne descend si
+   bas — c'est un relais mal réglé : repli exponentiel, rien d'allégé, **rien
+   d'écarté**. 🔴 Sans cette règle, derrière un relais qui répondait `413` à
+   tout, le lot tombait à un point puis chaque point était écarté : ~610 points
+   détruits par heure en recette.
+9. **Un point seul n'est écarté que si sa taille est établie comme cause** :
+   il dépasse 64 Kio **et** il est plus gros que tout corps déjà accepté depuis
+   le démarrage. Il est alors retenté `MAX_TOO_LARGE_REFUSALS` = 3 fois, avec
+   repli, puis **écarté** avec un avertissement au journal (taille et début de
+   la ligne) : il bloquerait sinon toute la file derrière lui. Jamais un lot
+   entier n'est écarté, et jamais un point ordinaire — la sonde n'en produit
+   aucun au-delà d'un Kio.
 
 ⚠️ **Une seule chose vide le tampon sans avoir écrit** : l'utilisateur qui coupe
-lui-même l'export (hormis le point isolé que la destination refuse, point 7
-ci-dessus). C'est explicite, journalisé avec le nombre de points abandonnés,
-et réservé à ce cas — **une panne, elle, ne fait jamais oublier**.
+lui-même l'export (hormis la ligne géante du point 9 — plus de 64 Kio, ce que
+la sonde ne produit jamais elle-même). C'est explicite, journalisé avec le nombre de points
+abandonnés, et réservé à ce cas — **une panne, elle, ne fait jamais oublier**.
 
 La profondeur du tampon remonte au hub à chaque battement (`buffered_points`,
 §3) : une sonde qui accumule sans livrer se voit **avant** qu'on découvre le trou
