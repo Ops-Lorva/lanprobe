@@ -51,10 +51,25 @@ pub const MAX_BATCH_POINTS: usize = 5_000;
 /// ⚠️ C'est aussi le délai : la requête a 10 s pour partir, et 512 Kio sur
 /// une liaison montante de 1 Mbit/s en prennent déjà 4.
 pub const MAX_BATCH_BYTES: usize = 512 * 1024;
-/// Refus en 413 d'un point **seul** avant qu'on l'écarte. Retenter tient
-/// compte d'un refus passager (un relais qu'on reconfigure) ; au-delà, le
-/// point bloquerait toute la file derrière lui.
+/// En dessous, un 413 n'est **pas** une question de taille. Un point fait
+/// 100 à 200 octets, le plus gros (un débit Ookla avec son URL) moins d'un
+/// Kio, et aucune limite sensée de hub ou de relais ne descend sous 64 Kio
+/// (nginx : 1 Mio par défaut). Un 413 sur un corps aussi petit vient d'un
+/// relais mal réglé ou d'une panne : repli exponentiel, rien d'allégé, rien
+/// d'écarté.
+pub const TOO_LARGE_FLOOR: usize = 64 * 1024;
+/// Refus en 413 d'un point **seul** avant qu'on l'écarte — et seulement si sa
+/// taille est établie comme cause (voir `flush_once`). Retenter tient compte
+/// d'un refus passager (un relais qu'on reconfigure) ; au-delà, le point
+/// bloquerait toute la file derrière lui.
 pub const MAX_TOO_LARGE_REFUSALS: u32 = 3;
+/// Lots réussis d'affilée avant de doubler la borne réduite par un 413.
+pub const SUCCESSES_BEFORE_GROWTH: u32 = 10;
+/// Délai avant de retenter une taille de lot déjà refusée. Sans lui, la
+/// borne remonterait à la taille refusée dix lots plus tard : un refus sur
+/// onze contre une limite fixe. Dix minutes, c'est au pire six refus par
+/// heure — et une limite levée est retrouvée sans redémarrer.
+pub const REFUSED_SIZE_QUARANTINE: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub struct ExportBuffer {
     points: VecDeque<BufferedPoint>,
@@ -65,10 +80,17 @@ pub struct ExportBuffer {
     path: Option<std::path::PathBuf>,
     dirty: bool,
     /// Plafond courant d'un lot en octets : `MAX_BATCH_BYTES`, divisé par
-    /// deux à chaque 413. Il ne remonte pas — la limite d'un hub ou d'un
-    /// relais ne change pas en cours de route, et osciller autour coûterait
-    /// un refus sur deux. Un redémarrage repart de `MAX_BATCH_BYTES`.
+    /// deux à chaque 413, doublé après `SUCCESSES_BEFORE_GROWTH` succès.
     batch_max_bytes: usize,
+    /// Succès d'affilée depuis le dernier changement de borne.
+    successes: u32,
+    /// Dernière taille de lot refusée en 413, et quand. La borne n'y remonte
+    /// qu'après `REFUSED_SIZE_QUARANTINE`.
+    refused: Option<(usize, std::time::Instant)>,
+    /// Plus gros corps accepté depuis le démarrage. Un point seul n'est
+    /// écarté pour sa taille que s'il est plus gros que tout ce qui est
+    /// passé : sinon, la taille n'est pas la cause du refus.
+    largest_accepted: usize,
     /// Refus en 413 du point de tête envoyé seul. Remis à zéro dès que la
     /// tête change.
     head_refusals: u32,
@@ -89,6 +111,9 @@ impl ExportBuffer {
             path: None,
             dirty: false,
             batch_max_bytes: MAX_BATCH_BYTES,
+            successes: 0,
+            refused: None,
+            largest_accepted: 0,
             head_refusals: 0,
         }
     }
@@ -141,12 +166,49 @@ impl ExportBuffer {
         }
     }
 
-    /// Un lot de `body_len` octets a été refusé comme trop volumineux : les
-    /// suivants feront au plus la moitié. Le plancher est le point seul, que
-    /// `batch` envoie quelle que soit la borne.
-    fn shrink_batch(&mut self, body_len: usize) -> usize {
-        self.batch_max_bytes = (body_len / 2).max(1);
+    /// Plafond courant d'un lot, en octets.
+    pub fn batch_limit(&self) -> usize {
         self.batch_max_bytes
+    }
+
+    /// Un lot de `body_len` octets a été refusé comme trop volumineux : les
+    /// suivants feront au plus la moitié, et cette taille n'est pas retentée
+    /// avant `REFUSED_SIZE_QUARANTINE`. Le plancher est le point seul, que
+    /// `batch` envoie quelle que soit la borne.
+    pub fn record_too_large(&mut self, body_len: usize, now: std::time::Instant) {
+        self.batch_max_bytes = (body_len / 2).max(1);
+        self.refused = Some((body_len, now));
+        self.successes = 0;
+    }
+
+    /// Un lot de `body_len` octets est passé. Après `SUCCESSES_BEFORE_GROWTH`
+    /// succès, la borne double, jusqu'à `MAX_BATCH_BYTES` — sauf à atteindre
+    /// une taille refusée il y a moins de `REFUSED_SIZE_QUARANTINE`.
+    pub fn record_success(&mut self, body_len: usize, now: std::time::Instant) {
+        self.largest_accepted = self.largest_accepted.max(body_len);
+        if self.batch_max_bytes >= MAX_BATCH_BYTES {
+            return;
+        }
+        self.successes += 1;
+        if self.successes < SUCCESSES_BEFORE_GROWTH {
+            return;
+        }
+        let next = (self.batch_max_bytes * 2).min(MAX_BATCH_BYTES);
+        let too_soon = self.refused.is_some_and(|(size, at)| {
+            next >= size && now.saturating_duration_since(at) < REFUSED_SIZE_QUARANTINE
+        });
+        if !too_soon {
+            self.batch_max_bytes = next;
+            self.successes = 0;
+        }
+    }
+
+    /// La taille de ce point seul, refusé en 413, est-elle **établie** comme
+    /// la cause ? Il faut qu'il dépasse le plancher, et qu'il soit plus gros
+    /// que tout corps déjà accepté. Un relais qui refuse tout ne remplit
+    /// jamais la seconde condition pour un point ordinaire.
+    fn too_large_is_established(&self, body_len: usize) -> bool {
+        body_len > TOO_LARGE_FLOOR && self.largest_accepted > 0 && body_len > self.largest_accepted
     }
 
     /// Compte un refus du point de tête envoyé seul ; rend le total.
@@ -408,7 +470,8 @@ pub enum FlushOutcome {
     Failed(String),
     /// `n` points écartés sans avoir été écrits : un point que la
     /// destination refuse seul, `MAX_TOO_LARGE_REFUSALS` fois, comme trop
-    /// volumineux. Jamais un lot entier.
+    /// volumineux — et dont la taille est établie comme cause. Jamais un lot
+    /// entier, jamais sur une panne.
     Abandoned(usize),
 }
 
@@ -427,9 +490,22 @@ pub async fn flush_once<W: PointWriter>(
         return FlushOutcome::Skipped;
     };
     let body_len = body.len();
-    match writer.write_points(body).await {
+    let result = writer.write_points(body).await;
+    // ⚠️ Un 413 sur un petit corps n'est pas une question de taille : il est
+    // traité comme une panne ordinaire. Sans cette règle, un relais qui
+    // refusait tout faisait tomber le lot à un point, puis écarter les points
+    // un à un — ~610 par heure en recette.
+    let result = match result {
+        Err(WriteError::TooLarge(e)) if body_len <= TOO_LARGE_FLOOR => Err(WriteError::Other(e)),
+        Err(WriteError::TooLarge(e)) if count == 1 && !buffer.too_large_is_established(body_len) => {
+            Err(WriteError::Other(e))
+        }
+        other => other,
+    };
+    match result {
         Ok(()) => {
             buffer.confirm(count);
+            buffer.record_success(body_len, now);
             backoff.reset();
             FlushOutcome::Written(count)
         }
@@ -437,15 +513,17 @@ pub async fn flush_once<W: PointWriter>(
         // retente à la seconde suivante, sans repli — le hub va bien, c'est
         // le lot qui ne passe pas. Rien n'est retiré du tampon.
         Err(WriteError::TooLarge(e)) if count > 1 => {
-            let max = buffer.shrink_batch(body_len);
+            buffer.record_too_large(body_len, now);
             tracing::warn!(
-                "lot de {count} points ({body_len} octets) refusé comme trop volumineux ({e}) — lots ramenés à {max} octets, aucun point perdu"
+                "lot de {count} points ({body_len} octets) refusé comme trop volumineux ({e}) — lots ramenés à {} octets, aucun point perdu",
+                buffer.batch_limit()
             );
             FlushOutcome::Failed(e)
         }
-        // Un point seul, refusé : après quelques tentatives espacées, on
-        // l'écarte plutôt que de bloquer toute la file derrière lui. Ce n'est
-        // jamais silencieux : sa taille et son début vont au journal.
+        // Un point seul, plus gros que le plancher et que tout ce qui est
+        // déjà passé : après quelques tentatives espacées, on l'écarte
+        // plutôt que de bloquer toute la file derrière lui. Ce n'est jamais
+        // silencieux : sa taille et son début vont au journal.
         Err(WriteError::TooLarge(e)) => {
             let refusals = buffer.refuse_head();
             if refusals < MAX_TOO_LARGE_REFUSALS {
@@ -675,6 +753,9 @@ mod tests {
         /// Taille au-delà de laquelle le corps est refusé en 413, comme le
         /// fait un hub déjà déployé au-delà de 2 Mio.
         max_body: Option<usize>,
+        /// Un relais mal réglé qui répond 413 à TOUT, quelle que soit la
+        /// taille.
+        refuse_all: std::sync::atomic::AtomicBool,
     }
 
     impl FakeWriter {
@@ -683,7 +764,11 @@ mod tests {
                 failures: std::sync::Mutex::new(failures),
                 bodies: std::sync::Mutex::new(Vec::new()),
                 max_body: None,
+                refuse_all: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+        fn refuse_everything(&self, on: bool) {
+            self.refuse_all.store(on, std::sync::atomic::Ordering::Relaxed);
         }
         fn too_large_above(max_body: usize) -> Self {
             Self {
@@ -698,7 +783,8 @@ mod tests {
 
     impl PointWriter for FakeWriter {
         async fn write_points(&self, body: String) -> Result<(), WriteError> {
-            let too_large = self.max_body.is_some_and(|max| body.len() > max);
+            let too_large = self.max_body.is_some_and(|max| body.len() > max)
+                || self.refuse_all.load(std::sync::atomic::Ordering::Relaxed);
             self.bodies.lock().unwrap().push(body);
             if too_large {
                 return Err(WriteError::TooLarge("413 Payload Too Large".to_string()));
@@ -929,29 +1015,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn un_point_unique_refuse_est_ecarte_apres_plusieurs_refus_sans_bloquer_la_file() {
+    async fn un_proxy_qui_refuse_tout_pendant_une_heure_ne_fait_perdre_aucun_point() {
+        // 🔴 Mesuré en recette : derrière un nginx qui répond 413 à tout, le
+        // lot tombait à un point, puis chaque point était écarté après trois
+        // refus — ~610 points détruits par heure. Un 413 sur un point de
+        // ~100 octets n'est pas une question de taille : c'est une panne.
+        let writer = FakeWriter::refusing(0);
+        let mut buf = ExportBuffer::new();
+        let mut backoff = Backoff::new();
+        let mut t = std::time::Instant::now();
+        // La destination a accepté des lots avant la panne : c'est le cas
+        // le plus traître, celui où l'on croit savoir ce qui passe.
+        let mut ts = SEC;
+        for _ in 0..100 {
+            buf.push_at(point(ts), ts);
+            ts += 1;
+        }
+        assert_eq!(flush_once(&writer, &mut buf, &mut backoff, t).await, FlushOutcome::Written(100));
+
+        writer.refuse_everything(true);
+        for _ in 0..10_000 {
+            buf.push_at(point(ts), ts);
+            ts += 1;
+        }
+        let pushed = buf.len();
+        let mut outcomes = Vec::new();
+        // Une heure, une tentative par seconde, et une mesure par seconde.
+        for _ in 0..3_600 {
+            t += Duration::from_secs(1);
+            buf.push_at(point(ts), ts);
+            ts += 1;
+            outcomes.push(flush_once(&writer, &mut buf, &mut backoff, t).await);
+        }
+
+        assert!(
+            !outcomes.iter().any(|o| matches!(o, FlushOutcome::Abandoned(_) | FlushOutcome::Written(_))),
+            "{:?}",
+            outcomes.iter().filter(|o| **o != FlushOutcome::Skipped).take(30).collect::<Vec<_>>()
+        );
+        assert_eq!(buf.len(), pushed + 3_600, "une panne ne fait jamais oublier");
+        // Et le repli s'applique : pas une requête par seconde pendant une heure.
+        assert!(writer.bodies().len() < 120, "{} requêtes", writer.bodies().len());
+
+        // La panne levée, tout part.
+        writer.refuse_everything(false);
+        for _ in 0..600 {
+            t += Duration::from_secs(1);
+            flush_once(&writer, &mut buf, &mut backoff, t).await;
+            if buf.is_empty() {
+                break;
+            }
+        }
+        assert!(buf.is_empty(), "{} points restent", buf.len());
+    }
+
+    #[tokio::test]
+    async fn un_point_de_quelques_kio_refuse_en_413_n_est_jamais_ecarte() {
+        // Sous le plancher, un 413 ne prouve rien sur la taille : repli,
+        // et le point attend.
         let writer = FakeWriter::too_large_above(1_000);
         let mut buf = ExportBuffer::new();
-        let geant = gros_point(SEC, 5_000);
-        buf.push_at(geant.clone(), SEC);
+        buf.push_at(gros_point(SEC, 5_000), SEC);
         buf.push_at(point(2 * SEC), 2 * SEC);
         let mut backoff = Backoff::new();
 
         let mut t = std::time::Instant::now();
-        let mut outcomes = Vec::new();
-        for _ in 0..20 {
-            outcomes.push(flush_once(&writer, &mut buf, &mut backoff, t).await);
+        for _ in 0..50 {
+            let out = flush_once(&writer, &mut buf, &mut backoff, t).await;
+            assert!(!matches!(out, FlushOutcome::Abandoned(_)), "{out:?}");
             t += Duration::from_secs(120);
+        }
+        assert_eq!(buf.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn une_ligne_geante_au_milieu_du_tampon_est_ecartee_et_le_reste_passe() {
+        let writer = FakeWriter::too_large_above(2 * 1024 * 1024);
+        let mut buf = ExportBuffer::new();
+        let geant = gros_point(10_000 * SEC, 5 * 1024 * 1024);
+        for i in 0..20_000u64 {
+            if i == 10_000 {
+                buf.push_at(geant.clone(), 10_000 * SEC);
+            }
+            buf.push_at(point(SEC + i * SEC), SEC + i * SEC);
+        }
+        let mut backoff = Backoff::new();
+
+        let mut t = std::time::Instant::now();
+        let mut outcomes = Vec::new();
+        for _ in 0..600 {
+            outcomes.push(flush_once(&writer, &mut buf, &mut backoff, t).await);
+            t += Duration::from_secs(1);
             if buf.is_empty() {
                 break;
             }
         }
 
-        assert!(buf.is_empty(), "la file est restée bloquée : {outcomes:?}");
+        assert!(buf.is_empty(), "la file est restée bloquée, {} points", buf.len());
         assert_eq!(
             outcomes.iter().filter(|o| **o == FlushOutcome::Abandoned(1)).count(),
             1,
-            "{outcomes:?}"
+            "seule la ligne géante est écartée"
         );
         let bodies = writer.bodies();
         assert_eq!(
@@ -959,7 +1123,55 @@ mod tests {
             MAX_TOO_LARGE_REFUSALS,
             "le point est retenté avant d'être écarté"
         );
-        assert_eq!(bodies.last().unwrap(), &point(2 * SEC));
+        let accepted: usize = bodies
+            .iter()
+            .filter(|b| b.len() <= 2 * 1024 * 1024)
+            .map(|b| b.lines().count())
+            .sum();
+        assert_eq!(accepted, 20_000, "tout le reste est passé");
+    }
+
+    #[test]
+    fn la_borne_remonte_apres_des_succes_sans_retenter_trop_tot_la_taille_refusee() {
+        let mut buf = ExportBuffer::new();
+        let t0 = std::time::Instant::now();
+        buf.record_too_large(MAX_BATCH_BYTES, t0);
+        assert_eq!(buf.batch_limit(), MAX_BATCH_BYTES / 2);
+
+        // Des succès tout de suite : la borne ne remonte pas jusqu'à la
+        // taille refusée — ce serait un refus sur deux.
+        for i in 0..100 {
+            buf.record_success(1_000, t0 + Duration::from_secs(i));
+        }
+        assert_eq!(buf.batch_limit(), MAX_BATCH_BYTES / 2);
+
+        // Bien plus tard, elle y retourne.
+        let later = t0 + REFUSED_SIZE_QUARANTINE + Duration::from_secs(1);
+        for i in 0..SUCCESSES_BEFORE_GROWTH {
+            buf.record_success(1_000, later + Duration::from_secs(i as u64));
+        }
+        assert_eq!(buf.batch_limit(), MAX_BATCH_BYTES);
+    }
+
+    #[test]
+    fn la_borne_remonte_par_paliers_apres_un_413_passager() {
+        // Un refus passager a fait tomber la borne bas : elle ne reste pas à
+        // un point par seconde jusqu'au redémarrage.
+        let mut buf = ExportBuffer::new();
+        let t0 = std::time::Instant::now();
+        buf.record_too_large(128 * 1024, t0);
+        assert_eq!(buf.batch_limit(), 64 * 1024);
+
+        let mut t = t0 + REFUSED_SIZE_QUARANTINE + Duration::from_secs(1);
+        let mut paliers = vec![buf.batch_limit()];
+        for _ in 0..(SUCCESSES_BEFORE_GROWTH * 10) {
+            t += Duration::from_secs(1);
+            buf.record_success(1_000, t);
+            if *paliers.last().unwrap() != buf.batch_limit() {
+                paliers.push(buf.batch_limit());
+            }
+        }
+        assert_eq!(paliers, vec![64 * 1024, 128 * 1024, 256 * 1024, MAX_BATCH_BYTES]);
     }
 
     #[tokio::test]
