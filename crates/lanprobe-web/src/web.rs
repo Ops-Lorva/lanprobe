@@ -133,7 +133,13 @@ pub fn build_router(state: AppState) -> Router {
         // le 404 protège ailleurs, retourné contre lui-même. La règle commune
         // n'est pas « le même code partout », c'est « ne rien révéler à qui n'a
         // pas déjà le droit de le savoir ».
-        .route("/api/probes/{id}/write", post(write_metrics))
+        .route(
+            "/api/probes/{id}/write",
+            // La limite par défaut d'axum (2 Mio) laissait une sonde déjà
+            // déployée renvoyer son tampon plein en 413 pour toujours : voir
+            // `MAX_WRITE_BYTES`. Les routes voisines gardent les 2 Mio.
+            post(write_metrics).layer(axum::extract::DefaultBodyLimit::max(MAX_WRITE_BYTES)),
+        )
         .route("/api/probes/{id}/heartbeat", post(heartbeat))
         .route("/api/probes/{id}/scans", post(publish_scan))
         .route("/api/probes/{id}/config", post(store_probe_config));
@@ -3530,23 +3536,104 @@ struct HeartbeatBody {
     gateway: Option<String>,
 }
 
+/// Plafond du corps de `POST /api/probes/{id}/write`.
+///
+/// 🔴 Une sonde jusqu'à la 2.4.11 envoie **tout son tampon** en un seul corps.
+/// Après une coupure de quelques heures, ce sont 100 000 points (`MAX_POINTS`
+/// côté sonde) : ~10 Mo en lignes de ping ordinaires (~100 octets), 20 Mo au
+/// pire réaliste (nom de sonde long, IPv6, ~200 octets par ligne). La limite
+/// par défaut d'axum, 2 Mio, la renvoyait en 413 à chaque minute, et le tampon
+/// ne se vidait plus jamais. 32 Mio absorbent ce pire avec une marge ; les
+/// sondes à jour, elles, envoient des lots de 512 Kio au plus.
+const MAX_WRITE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Au-delà, un corps compte comme « gros » et passe par `BIG_WRITES`.
+const BIG_WRITE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Gros corps lus en même temps. Chacun coûte jusqu'à `MAX_WRITE_BYTES` de
+/// mémoire : après une panne du hub, toutes les sondes d'un parc reviennent
+/// à la même minute avec un tampon plein. Deux à la fois bornent la pointe à
+/// ~70 Mo ; les autres attendent leur tour — au pire leur requête expire et
+/// elles réessaient au tour suivant, sans rien perdre.
+static BIG_WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Taille d'un morceau relayé vers Influx, avant étiquetage. Influx 2 refuse
+/// un corps au-delà de 25 Mo (`http-max-body-size`) et lui laisse 10 s :
+/// relayer un lot de 32 Mio d'un bloc le ferait échouer en aval, et la sonde
+/// recevrait un 502 pour toujours au lieu d'un 413.
+const RELAY_CHUNK_BYTES: usize = 1024 * 1024;
+
+/// Découpe un corps line protocol en morceaux d'au plus `max` octets, sur des
+/// fins de ligne. Une ligne plus longue que `max` fait un morceau à elle seule.
+fn line_chunks(body: &str, max: usize) -> impl Iterator<Item = &str> {
+    let mut rest = body;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        // Recherche sur les octets : `max` peut tomber au milieu d'un
+        // caractère, une fin de ligne jamais.
+        let bytes = rest.as_bytes();
+        let mut end = rest.len();
+        if max < end {
+            end = match bytes[..max].iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => bytes.iter().position(|&b| b == b'\n').map_or(end, |nl| nl + 1),
+            };
+        }
+        let (chunk, tail) = rest.split_at(end);
+        rest = tail;
+        Some(chunk)
+    })
+}
+
 /// Écriture des mesures, relayée vers Influx.
 ///
 /// Les sondes n'atteignent plus Influx directement : une seule porte, une
 /// seule authentification, un seul certificat. Le corps est du line protocol
 /// brut, transmis tel quel — le hub relaie, il n'accumule pas.
+///
+/// ⚠️ Le corps n'est lu qu'**après** le contrôle du jeton : avec une limite de
+/// 32 Mio, un inconnu ne doit pas pouvoir faire lire 32 Mio au hub. D'où la
+/// `Request` brute plutôt qu'un extracteur `String`, qui lirait d'abord.
 async fn write_metrics(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    headers: HeaderMap,
-    body: String,
+    request: axum::extract::Request,
 ) -> Response {
-    let Some(token) = bearer_token(&headers) else {
+    use axum::extract::FromRequest;
+    let Some(token) = bearer_token(request.headers()) else {
         return fail(StatusCode::UNAUTHORIZED, "jeton de sonde requis");
     };
     if let Err(e) = state.db.authenticate_probe(&id, &token) {
         return error_response(e);
     }
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    // Sans longueur annoncée, on suppose le pire.
+    let _permit = if declared.is_none_or(|n| n > BIG_WRITE_BYTES) {
+        BIG_WRITES.acquire().await.ok()
+    } else {
+        None
+    };
+    let body = match String::from_request(request, &state).await {
+        Ok(body) => body,
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                // Une sonde à jour n'arrive jamais ici : c'est une sonde
+                // ancienne, ou autre chose qu'une sonde. Le dire, avec de
+                // quoi la retrouver.
+                tracing::warn!(
+                    "écriture de la sonde {id} refusée : corps de {} au-delà de {MAX_WRITE_BYTES} octets",
+                    declared.map_or("taille inconnue".to_string(), |n| format!("{n} octets"))
+                );
+            }
+            return rejection.into_response();
+        }
+    };
     if body.trim().is_empty() {
         // Un lot vide n'est pas une erreur : une sonde qui n'a rien mesuré
         // pendant son intervalle a le droit de le dire sans être rejetée.
@@ -3566,15 +3653,26 @@ async fn write_metrics(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    let tagged = tag_lines(&body, &probe.probe_id, &probe.site_id);
-    let lines = tagged.lines().filter(|l| !l.trim().is_empty()).count();
-    match state.influx.write_line_protocol(tagged).await {
-        Ok(()) => ok_json(json!({ "ok": true, "written": lines })),
-        // 502 et non 500 : la panne est en aval du hub. La sonde doit
-        // conserver son lot et réessayer, pas le jeter comme s'il était
-        // malformé — un 4xx lui dirait au contraire d'abandonner.
-        Err(e) => fail(StatusCode::BAD_GATEWAY, &e),
+    // Relayé par morceaux, étiquetés au fil de l'eau : jamais une copie
+    // étiquetée du lot entier en mémoire. Si un morceau échoue, les
+    // précédents sont déjà écrits ; la sonde rejouera le lot entier, et
+    // Influx écrase un point de mêmes mesure, étiquettes et horodatage.
+    let mut lines = 0;
+    for chunk in line_chunks(&body, RELAY_CHUNK_BYTES) {
+        let tagged = tag_lines(chunk, &probe.probe_id, &probe.site_id);
+        if tagged.is_empty() {
+            continue;
+        }
+        let count = tagged.lines().count();
+        if let Err(e) = state.influx.write_line_protocol(tagged).await {
+            // 502 et non 500 : la panne est en aval du hub. La sonde doit
+            // conserver son lot et réessayer, pas le jeter comme s'il était
+            // malformé — un 4xx lui dirait au contraire d'abandonner.
+            return fail(StatusCode::BAD_GATEWAY, &e);
+        }
+        lines += count;
     }
+    ok_json(json!({ "ok": true, "written": lines }))
 }
 
 /// Ne retient une valeur d'identité réseau du battement que si c'est vraiment
@@ -12623,6 +12721,129 @@ mod tests {
         let (status, body, _) = h.call(request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["written"], 0);
+    }
+
+    // ── Taille d'un lot d'écriture ─────────────────────────────────────────
+
+    /// Un lot de line protocol d'au moins `octets`, en lignes réalistes.
+    fn lot_de(octets: usize) -> String {
+        let line = "ping_latency,host=PC-ACCUEIL-01,ip=192.168.1.254 latency_ms=12i,alive=true 1765800000123000000\n";
+        line.repeat(octets / line.len() + 1)
+    }
+
+    fn write_request(probe_id: &str, token: &str, body: Body) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/api/probes/{probe_id}/write"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(body)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_batch_is_relayed_in_whole_lines() {
+        let chunks: Vec<_> = line_chunks("a\nbb\nccc", 4).collect();
+        assert_eq!(chunks, ["a\n", "bb\n", "ccc"]);
+        // Une ligne plus longue que le morceau part seule, entière.
+        let chunks: Vec<_> = line_chunks("a\nlongue\nb\n", 3).collect();
+        assert_eq!(chunks, ["a\n", "longue\n", "b\n"]);
+        assert_eq!(line_chunks("", 3).count(), 0);
+        // La borne tombe au milieu d'un caractère : pas de panique.
+        let chunks: Vec<_> = line_chunks("été\nà\n", 1).collect();
+        assert_eq!(chunks, ["été\n", "à\n"]);
+    }
+
+    #[tokio::test]
+    async fn a_write_of_3_mb_is_accepted() {
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let body = lot_de(3_000_000);
+        let lines = body.lines().count();
+
+        let (status, json, _) = h.call(write_request(&probe_id, &token, Body::from(body))).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["written"], lines);
+    }
+
+    #[tokio::test]
+    async fn the_full_buffer_of_a_deployed_probe_is_accepted_and_relayed_in_chunks() {
+        // Une sonde déjà déployée envoie tout son tampon d'un coup : 100 000
+        // points, ~10 Mo. Le hub l'acceptait jusqu'à 2 Mio seulement.
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let body = lot_de(10_000_000);
+        let lines = body.lines().count();
+
+        let (status, json, _) = h.call(write_request(&probe_id, &token, Body::from(body))).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["written"], lines);
+        // Le faux Influx refuse lui aussi au-delà de 2 Mio, comme Influx
+        // au-delà de sa propre limite : le relais passe donc par morceaux.
+        let writes: Vec<_> = h
+            ._fake
+            .calls()
+            .into_iter()
+            .filter(|(m, p, _)| m == "POST" && p.starts_with("/api/v2/write"))
+            .collect();
+        assert!(writes.len() > 1, "{} écriture(s) vers Influx", writes.len());
+        assert_eq!(writes.iter().map(|(_, _, b)| b.lines().count()).sum::<usize>(), lines);
+        assert!(writes.iter().all(|(_, _, b)| b.contains(",probe_id=")));
+    }
+
+    #[tokio::test]
+    async fn a_write_beyond_the_limit_is_refused_with_413() {
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let body = "x".repeat(MAX_WRITE_BYTES + 1);
+
+        let (status, _, _) = h.call(write_request(&probe_id, &token, Body::from(body))).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn neighbouring_probe_routes_keep_the_default_limit() {
+        // La limite élargie vaut pour `/write` seulement.
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, token) = h.enroll(&session, "Durand", "Paris").await;
+        let body = json!({ "version": "2.4.11", "pad": "x".repeat(3_000_000) }).to_string();
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/probes/{probe_id}/heartbeat"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+
+        let (status, _, _) = h.call(request).await;
+
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_caller_cannot_make_the_hub_read_a_large_body() {
+        // Le jeton est contrôlé AVANT de lire le corps : sans quoi n'importe
+        // qui ferait lire jusqu'à la limite au hub. Corps sans fin, mauvais
+        // jeton : la réponse doit être 401, pas 413 après lecture.
+        let h = Harness::with_admin().await;
+        let session = h.login().await;
+        let (probe_id, _) = h.enroll(&session, "Durand", "Paris").await;
+        let endless = Body::from_stream(tokio_util::io::ReaderStream::new(tokio::io::repeat(b'x')));
+
+        let (status, _, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            h.call(write_request(&probe_id, "faux", endless)),
+        )
+        .await
+        .expect("le hub a lu le corps d'un inconnu");
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     // ── Jetons de lecture ──────────────────────────────────────────────────

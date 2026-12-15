@@ -40,6 +40,22 @@ pub const MAX_POINTS: usize = 100_000;
 /// décrit plus l'incident qu'on analyse.
 pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// Plafond d'un lot, en points. 🔴 Le lot était **tout le tampon** : après
+/// quelques heures de coupure, 100 000 points faisaient un corps de ~10 Mo,
+/// que le hub refusait en 413 au-delà de 2 Mio — et la sonde renvoyait le même
+/// lot chaque minute, pour toujours. Un lot par seconde de 5 000 points vide
+/// un tampon plein en une vingtaine de secondes.
+pub const MAX_BATCH_POINTS: usize = 5_000;
+/// Plafond d'un lot, en octets de corps. Sous les 2 Mio d'un hub déjà déployé
+/// avec une marge large, et sous le 1 Mio par défaut d'un nginx placé devant.
+/// ⚠️ C'est aussi le délai : la requête a 10 s pour partir, et 512 Kio sur
+/// une liaison montante de 1 Mbit/s en prennent déjà 4.
+pub const MAX_BATCH_BYTES: usize = 512 * 1024;
+/// Refus en 413 d'un point **seul** avant qu'on l'écarte. Retenter tient
+/// compte d'un refus passager (un relais qu'on reconfigure) ; au-delà, le
+/// point bloquerait toute la file derrière lui.
+pub const MAX_TOO_LARGE_REFUSALS: u32 = 3;
+
 pub struct ExportBuffer {
     points: VecDeque<BufferedPoint>,
     max_points: usize,
@@ -48,6 +64,14 @@ pub struct ExportBuffer {
     /// de config accessible).
     path: Option<std::path::PathBuf>,
     dirty: bool,
+    /// Plafond courant d'un lot en octets : `MAX_BATCH_BYTES`, divisé par
+    /// deux à chaque 413. Il ne remonte pas — la limite d'un hub ou d'un
+    /// relais ne change pas en cours de route, et osciller autour coûterait
+    /// un refus sur deux. Un redémarrage repart de `MAX_BATCH_BYTES`.
+    batch_max_bytes: usize,
+    /// Refus en 413 du point de tête envoyé seul. Remis à zéro dès que la
+    /// tête change.
+    head_refusals: u32,
 }
 
 impl ExportBuffer {
@@ -64,6 +88,8 @@ impl ExportBuffer {
             max_age_ns: max_age.as_nanos().min(u64::MAX as u128) as u64,
             path: None,
             dirty: false,
+            batch_max_bytes: MAX_BATCH_BYTES,
+            head_refusals: 0,
         }
     }
 
@@ -85,17 +111,23 @@ impl ExportBuffer {
     }
 
     /// Le lot prêt à partir : le nombre de points et le corps de la requête.
+    ///
+    /// Les plus anciens d'abord, au plus `MAX_BATCH_POINTS` points et
+    /// `batch_max_bytes` octets. Le point de tête part toujours, même plus
+    /// gros que la borne : sinon il ne partirait jamais, et rien derrière lui.
     pub fn batch(&self) -> Option<(usize, String)> {
-        if self.points.is_empty() {
-            return None;
+        let mut points = self.points.iter();
+        let mut body = points.next()?.line.clone();
+        let mut count = 1;
+        for p in points {
+            if count == MAX_BATCH_POINTS || body.len() + 1 + p.line.len() > self.batch_max_bytes {
+                break;
+            }
+            body.push('\n');
+            body.push_str(&p.line);
+            count += 1;
         }
-        let body = self
-            .points
-            .iter()
-            .map(|p| p.line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Some((self.points.len(), body))
+        Some((count, body))
     }
 
     /// Confirme l'écriture des `count` points les plus anciens — eux seuls
@@ -105,7 +137,33 @@ impl ExportBuffer {
         if count > 0 {
             self.points.drain(0..count);
             self.dirty = true;
+            self.head_refusals = 0;
         }
+    }
+
+    /// Un lot de `body_len` octets a été refusé comme trop volumineux : les
+    /// suivants feront au plus la moitié. Le plancher est le point seul, que
+    /// `batch` envoie quelle que soit la borne.
+    fn shrink_batch(&mut self, body_len: usize) -> usize {
+        self.batch_max_bytes = (body_len / 2).max(1);
+        self.batch_max_bytes
+    }
+
+    /// Compte un refus du point de tête envoyé seul ; rend le total.
+    fn refuse_head(&mut self) -> u32 {
+        self.head_refusals += 1;
+        self.head_refusals
+    }
+
+    /// Écarte le point de tête — réservé au point que la destination refuse
+    /// seul, de façon répétée. Toujours journalisé par l'appelant.
+    fn drop_head(&mut self) -> Option<BufferedPoint> {
+        let head = self.points.pop_front();
+        if head.is_some() {
+            self.dirty = true;
+            self.head_refusals = 0;
+        }
+        head
     }
 
     /// Chemin du tampon persistant dans le répertoire de config.
@@ -182,6 +240,7 @@ impl ExportBuffer {
         }
         self.points.clear();
         self.dirty = true;
+        self.head_refusals = 0;
     }
 
     /// Applique les deux bornes et journalise ce qui a été abandonné.
@@ -200,6 +259,9 @@ impl ExportBuffer {
         if self.points.len() > self.max_points {
             dropped.too_many = self.points.len() - self.max_points;
             self.points.drain(0..dropped.too_many);
+        }
+        if dropped.any() {
+            self.head_refusals = 0;
         }
 
         if dropped.too_old > 0 {
@@ -315,7 +377,25 @@ impl Backoff {
 /// Destination d'un lot de points. Abstrait InfluxDB et le hub, et permet de
 /// tester la boucle d'envoi sans réseau.
 pub trait PointWriter {
-    fn write_points(&self, body: String) -> impl Future<Output = Result<(), String>> + Send;
+    fn write_points(&self, body: String) -> impl Future<Output = Result<(), WriteError>> + Send;
+}
+
+/// Pourquoi une écriture a échoué. Le 413 est mis à part : réessayer le même
+/// lot après un repli n'y change rien, il faut un lot plus petit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// La destination refuse le corps comme trop volumineux (413).
+    TooLarge(String),
+    /// Toute autre panne : réseau, hub, Influx. Le repli s'applique.
+    Other(String),
+}
+
+impl std::fmt::Display for WriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WriteError::TooLarge(e) | WriteError::Other(e) => f.write_str(e),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -326,6 +406,10 @@ pub enum FlushOutcome {
     Written(usize),
     /// Échec : le tampon garde tout, le repli s'allonge.
     Failed(String),
+    /// `n` points écartés sans avoir été écrits : un point que la
+    /// destination refuse seul, `MAX_TOO_LARGE_REFUSALS` fois, comme trop
+    /// volumineux. Jamais un lot entier.
+    Abandoned(usize),
 }
 
 /// Une tentative d'écriture. Le tampon ne perd un point qu'une fois la
@@ -342,11 +426,44 @@ pub async fn flush_once<W: PointWriter>(
     let Some((count, body)) = buffer.batch() else {
         return FlushOutcome::Skipped;
     };
+    let body_len = body.len();
     match writer.write_points(body).await {
         Ok(()) => {
             buffer.confirm(count);
             backoff.reset();
             FlushOutcome::Written(count)
+        }
+        // Lot de plusieurs points trop gros : on le coupe en deux et on
+        // retente à la seconde suivante, sans repli — le hub va bien, c'est
+        // le lot qui ne passe pas. Rien n'est retiré du tampon.
+        Err(WriteError::TooLarge(e)) if count > 1 => {
+            let max = buffer.shrink_batch(body_len);
+            tracing::warn!(
+                "lot de {count} points ({body_len} octets) refusé comme trop volumineux ({e}) — lots ramenés à {max} octets, aucun point perdu"
+            );
+            FlushOutcome::Failed(e)
+        }
+        // Un point seul, refusé : après quelques tentatives espacées, on
+        // l'écarte plutôt que de bloquer toute la file derrière lui. Ce n'est
+        // jamais silencieux : sa taille et son début vont au journal.
+        Err(WriteError::TooLarge(e)) => {
+            let refusals = buffer.refuse_head();
+            if refusals < MAX_TOO_LARGE_REFUSALS {
+                let delay = backoff.record_failure_at(now);
+                tracing::warn!(
+                    "un point de {body_len} octets est refusé comme trop volumineux ({e}), refus {refusals}/{MAX_TOO_LARGE_REFUSALS} — nouvelle tentative dans {} s",
+                    delay.as_secs()
+                );
+                return FlushOutcome::Failed(e);
+            }
+            if let Some(head) = buffer.drop_head() {
+                tracing::warn!(
+                    "point de {body_len} octets écarté après {refusals} refus ({e}), non écrit : {}…",
+                    head.line.chars().take(120).collect::<String>()
+                );
+            }
+            backoff.reset();
+            FlushOutcome::Abandoned(1)
         }
         Err(e) => {
             let delay = backoff.record_failure_at(now);
@@ -355,7 +472,7 @@ pub async fn flush_once<W: PointWriter>(
                 buffer.len(),
                 delay.as_secs()
             );
-            FlushOutcome::Failed(e)
+            FlushOutcome::Failed(e.to_string())
         }
     }
 }
@@ -555,6 +672,9 @@ mod tests {
     struct FakeWriter {
         failures: std::sync::Mutex<usize>,
         bodies: std::sync::Mutex<Vec<String>>,
+        /// Taille au-delà de laquelle le corps est refusé en 413, comme le
+        /// fait un hub déjà déployé au-delà de 2 Mio.
+        max_body: Option<usize>,
     }
 
     impl FakeWriter {
@@ -562,6 +682,13 @@ mod tests {
             Self {
                 failures: std::sync::Mutex::new(failures),
                 bodies: std::sync::Mutex::new(Vec::new()),
+                max_body: None,
+            }
+        }
+        fn too_large_above(max_body: usize) -> Self {
+            Self {
+                max_body: Some(max_body),
+                ..Self::refusing(0)
             }
         }
         fn bodies(&self) -> Vec<String> {
@@ -570,12 +697,16 @@ mod tests {
     }
 
     impl PointWriter for FakeWriter {
-        async fn write_points(&self, body: String) -> Result<(), String> {
+        async fn write_points(&self, body: String) -> Result<(), WriteError> {
+            let too_large = self.max_body.is_some_and(|max| body.len() > max);
             self.bodies.lock().unwrap().push(body);
+            if too_large {
+                return Err(WriteError::TooLarge("413 Payload Too Large".to_string()));
+            }
             let mut left = self.failures.lock().unwrap();
             if *left > 0 {
                 *left -= 1;
-                Err("influx injoignable".to_string())
+                Err(WriteError::Other("influx injoignable".to_string()))
             } else {
                 Ok(())
             }
@@ -673,6 +804,191 @@ mod tests {
             writer.bodies()[1],
             format!("{}\n{}", point(1 * SEC), point(2 * SEC))
         );
+    }
+
+    // ── Lots bornés ────────────────────────────────────────────────────────
+
+    /// Une ligne de taille réaliste (~100 octets), comme celles d'un
+    /// `ping:tick` : c'est l'essentiel d'un tampon plein.
+    fn ligne_reelle(i: u64) -> (String, u64) {
+        let ts = 1_765_800_000_000_000_000u64 + i * 1_000_000;
+        (
+            format!(
+                "ping_latency,host=PC-ACCUEIL-01,ip=192.168.{}.{} latency_ms={}i,alive=true {ts}",
+                i / 256 % 256,
+                i % 256,
+                i % 900
+            ),
+            ts,
+        )
+    }
+
+    fn gros_point(ts_ns: u64, taille: usize) -> String {
+        format!("speedtest,host=a result_url=\"{}\" {ts_ns}", "x".repeat(taille))
+    }
+
+    #[test]
+    fn le_lot_est_borne_en_nombre_et_part_des_plus_anciens() {
+        let mut buf = ExportBuffer::new();
+        for i in 0..(MAX_BATCH_POINTS as u64 + 10) {
+            buf.push_at(point(SEC + i), SEC + i);
+        }
+        let (count, body) = buf.batch().unwrap();
+        assert_eq!(count, MAX_BATCH_POINTS);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), count, "le compte rendu doit être celui du corps");
+        assert_eq!(lines[0], point(SEC));
+        assert_eq!(lines[count - 1], point(SEC + count as u64 - 1));
+    }
+
+    #[test]
+    fn le_lot_est_borne_en_octets() {
+        let mut buf = ExportBuffer::new();
+        for i in 0..200 {
+            buf.push_at(gros_point(SEC + i, 10_000), SEC + i);
+        }
+        let (count, body) = buf.batch().unwrap();
+        assert!(body.len() <= MAX_BATCH_BYTES, "{} octets", body.len());
+        assert!(count > 1 && count < 200, "{count} points");
+        assert_eq!(body.lines().count(), count);
+        assert!(body.starts_with(&gros_point(SEC, 10_000)));
+    }
+
+    #[test]
+    fn la_confirmation_d_un_lot_borne_ne_retire_que_ce_lot() {
+        let mut buf = ExportBuffer::new();
+        for i in 0..(MAX_BATCH_POINTS as u64 + 100) {
+            buf.push_at(point(SEC + i), SEC + i);
+        }
+        let (count, _) = buf.batch().unwrap();
+        // Un point naît pendant l'écriture.
+        let tard = SEC + MAX_BATCH_POINTS as u64 + 1_000;
+        buf.push_at(point(tard), tard);
+        buf.confirm(count);
+
+        assert_eq!(buf.len(), 101);
+        let (_, body) = buf.batch().unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines[0], point(SEC + MAX_BATCH_POINTS as u64));
+        assert_eq!(*lines.last().unwrap(), point(tard));
+    }
+
+    #[test]
+    fn un_point_plus_gros_que_la_borne_part_seul_sans_bloquer() {
+        // En tête : il part seul, plutôt que de ne jamais partir.
+        let mut buf = ExportBuffer::new();
+        buf.push_at(gros_point(SEC, MAX_BATCH_BYTES + 10), SEC);
+        buf.push_at(point(2 * SEC), 2 * SEC);
+        assert_eq!(buf.batch().unwrap().0, 1);
+
+        // Derrière d'autres : il clôt le lot qui le précède.
+        let mut buf = ExportBuffer::new();
+        buf.push_at(point(SEC), SEC);
+        buf.push_at(gros_point(2 * SEC, MAX_BATCH_BYTES + 10), 2 * SEC);
+        let (count, body) = buf.batch().unwrap();
+        assert_eq!((count, body), (1, point(SEC)));
+    }
+
+    #[tokio::test]
+    async fn un_413_reduit_le_lot_au_lieu_de_le_reessayer_a_l_identique() {
+        // Un relais devant le hub qui refuse au-delà de 100 Kio.
+        let writer = FakeWriter::too_large_above(100 * 1024);
+        let mut buf = ExportBuffer::new();
+        for i in 0..MAX_BATCH_POINTS as u64 {
+            buf.push_at(point(SEC + i), SEC + i);
+        }
+        let mut backoff = Backoff::new();
+        let t0 = std::time::Instant::now();
+
+        let out = flush_once(&writer, &mut buf, &mut backoff, t0).await;
+        assert!(matches!(out, FlushOutcome::Failed(_)), "{out:?}");
+        assert_eq!(buf.len(), MAX_BATCH_POINTS, "un lot refusé ne perd aucun point");
+
+        // La tentative suivante, une seconde plus tard, envoie moitié moins.
+        let out = flush_once(&writer, &mut buf, &mut backoff, t0 + Duration::from_secs(1)).await;
+        let bodies = writer.bodies();
+        assert_eq!(bodies.len(), 2, "le 413 ne doit pas imposer le repli d'une panne");
+        assert!(bodies[1].len() <= bodies[0].len() / 2, "{out:?}");
+
+        // Et la file finit par se vider, sans un point perdu.
+        let mut t = t0 + Duration::from_secs(1);
+        let mut written = 0;
+        for _ in 0..200 {
+            t += Duration::from_secs(1);
+            if let FlushOutcome::Written(n) = flush_once(&writer, &mut buf, &mut backoff, t).await {
+                written += n;
+            }
+            if buf.is_empty() {
+                break;
+            }
+        }
+        assert!(buf.is_empty(), "{} points restent", buf.len());
+        let refused = writer.bodies().iter().filter(|b| b.len() > 100 * 1024).count();
+        assert_eq!(written, MAX_BATCH_POINTS);
+        assert!(refused <= 2, "{refused} lots refusés : la réduction doit durer");
+    }
+
+    #[tokio::test]
+    async fn un_point_unique_refuse_est_ecarte_apres_plusieurs_refus_sans_bloquer_la_file() {
+        let writer = FakeWriter::too_large_above(1_000);
+        let mut buf = ExportBuffer::new();
+        let geant = gros_point(SEC, 5_000);
+        buf.push_at(geant.clone(), SEC);
+        buf.push_at(point(2 * SEC), 2 * SEC);
+        let mut backoff = Backoff::new();
+
+        let mut t = std::time::Instant::now();
+        let mut outcomes = Vec::new();
+        for _ in 0..20 {
+            outcomes.push(flush_once(&writer, &mut buf, &mut backoff, t).await);
+            t += Duration::from_secs(120);
+            if buf.is_empty() {
+                break;
+            }
+        }
+
+        assert!(buf.is_empty(), "la file est restée bloquée : {outcomes:?}");
+        assert_eq!(
+            outcomes.iter().filter(|o| **o == FlushOutcome::Abandoned(1)).count(),
+            1,
+            "{outcomes:?}"
+        );
+        let bodies = writer.bodies();
+        assert_eq!(
+            bodies.iter().filter(|b| **b == geant).count() as u32,
+            MAX_TOO_LARGE_REFUSALS,
+            "le point est retenté avant d'être écarté"
+        );
+        assert_eq!(bodies.last().unwrap(), &point(2 * SEC));
+    }
+
+    #[tokio::test]
+    async fn un_tampon_plein_se_vide_en_lots_face_a_un_hub_limite_a_2_mio() {
+        // Le défaut constaté : 100 000 points, un seul corps de ~10 Mo, un
+        // hub déjà déployé qui refuse au-delà de 2 Mio — pour toujours.
+        let writer = FakeWriter::too_large_above(2 * 1024 * 1024);
+        let mut buf = ExportBuffer::new();
+        for i in 0..MAX_POINTS as u64 {
+            let (line, ts) = ligne_reelle(i);
+            buf.push_at(line, ts);
+        }
+        let mut backoff = Backoff::new();
+
+        // Une tentative par seconde, comme la boucle d'envoi.
+        let mut t = std::time::Instant::now();
+        let mut ticks = 0;
+        while !buf.is_empty() && ticks < 600 {
+            flush_once(&writer, &mut buf, &mut backoff, t).await;
+            t += Duration::from_secs(1);
+            ticks += 1;
+        }
+
+        assert!(buf.is_empty(), "{} points restent après {ticks} s", buf.len());
+        assert!(ticks <= 30, "{ticks} s pour vider le tampon");
+        let bodies = writer.bodies();
+        assert!(bodies.iter().all(|b| b.len() <= MAX_BATCH_BYTES));
+        assert_eq!(bodies.iter().map(|b| b.lines().count()).sum::<usize>(), MAX_POINTS);
+        assert_eq!(bodies[0].lines().next().unwrap(), ligne_reelle(0).0, "les plus anciens d'abord");
     }
 
     #[test]

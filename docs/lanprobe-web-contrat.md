@@ -38,6 +38,18 @@ croit déjà livrées. Une panne d'Influx répond `502`, pas `500` — c'est le
 signal pour la sonde de conserver son lot et de réessayer, là où un `4xx` lui
 dirait de l'abandonner.
 
+**Taille d'un lot : 32 Mio acceptés par le hub, 512 Kio envoyés par la sonde.**
+La route `/write` accepte un corps jusqu'à `MAX_WRITE_BYTES` = 32 Mio — elle
+seule, les autres gardent les 2 Mio d'axum. C'est ce qu'il faut pour qu'une
+sonde jusqu'à la 2.4.11, qui envoie **tout** son tampon d'un coup (100 000
+points, ~10 Mo, 20 Mo au pire réaliste), finisse par le vider : à 2 Mio elle
+recevait un `413` chaque minute, pour toujours. Le jeton est contrôlé **avant**
+de lire le corps, deux gros corps au plus sont lus à la fois, et le hub relaie
+vers Influx par morceaux d'1 Mio (Influx refuse au-delà de 25 Mo). Un `413`
+au-delà de la limite est journalisé avec l'identifiant de la sonde et la
+taille annoncée. Les sondes à jour, elles, découpent leur tampon (§5) et
+n'approchent jamais cette limite.
+
 **Pourquoi le battement de cœur reste un flux à part.** Les mesures ne disent
 rien d'une sonde éteinte : « rien » ressemble exactement à « tout va bien »
 dans une base de séries temporelles. Le battement de cœur est ce qui distingue
@@ -858,7 +870,7 @@ l'incident qu'on voudrait analyser — et la 1.1.5 le faisait, `buffer.clear()`
 
 Cinq propriétés le tiennent, et elles sont **acquises** :
 
-1. **Rien ne quitte le tampon avant confirmation.** L'écriture emporte tout le
+1. **Rien ne quitte le tampon avant confirmation.** L'écriture emporte un
    lot ; seuls les `n` points confirmés sont retirés, **par la tête**. Les points
    nés pendant l'écriture restent en attente — les retirer par un décompte global
    les emporterait sans qu'ils aient jamais été envoyés. Un échec ne retire rien
@@ -885,10 +897,26 @@ Cinq propriétés le tiennent, et elles sont **acquises** :
 5. **Repli exponentiel** — 1 s, doublé à chaque échec, **plafonné à 60 s**, remis à
    zéro par la première écriture réussie. On ne martèle pas un Influx qui
    redémarre.
+6. **Lots bornés** — un lot, ce sont les points **les plus anciens**, au plus
+   `MAX_BATCH_POINTS` = 5 000 points **et** `MAX_BATCH_BYTES` = 512 Kio de
+   corps : sous les 2 Mio des hubs déjà déployés, sous le 1 Mio par défaut d'un
+   nginx placé devant, et dans les 10 s de la requête sur une liaison lente. Un
+   lot par seconde vide un tampon plein (100 000 points) en une vingtaine de
+   secondes. 🔴 Avant la correction, le lot était **tout** le tampon : au-delà
+   de ~2 Mo, le hub le refusait en `413` et la sonde le renvoyait à l'identique
+   chaque minute — le tampon ne se vidait plus jamais.
+7. **Un `413` allège le lot, il ne le répète pas.** Un lot de plusieurs points
+   refusé comme trop volumineux est retenté à la seconde suivante deux fois
+   plus petit (la borne ne remonte pas avant le redémarrage), sans repli et sans
+   rien retirer. Un point **seul** refusé est retenté
+   `MAX_TOO_LARGE_REFUSALS` = 3 fois, avec repli, puis **écarté** avec un
+   avertissement au journal (taille et début de la ligne) : il bloquerait sinon
+   toute la file derrière lui. Jamais un lot entier n'est écarté.
 
 ⚠️ **Une seule chose vide le tampon sans avoir écrit** : l'utilisateur qui coupe
-lui-même l'export. C'est explicite, journalisé avec le nombre de points
-abandonnés, et réservé à ce cas — **une panne, elle, ne fait jamais oublier**.
+lui-même l'export (hormis le point isolé que la destination refuse, point 7
+ci-dessus). C'est explicite, journalisé avec le nombre de points abandonnés,
+et réservé à ce cas — **une panne, elle, ne fait jamais oublier**.
 
 La profondeur du tampon remonte au hub à chaque battement (`buffered_points`,
 §3) : une sonde qui accumule sans livrer se voit **avant** qu'on découvre le trou

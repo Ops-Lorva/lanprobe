@@ -2,14 +2,14 @@
 //!
 //! Le module écoute le bus `broadcast::Sender<BroadcastEvent>` et convertit
 //! chaque event en lignes InfluxDB Line Protocol. Les lignes sont bufférisées
-//! et flushées toutes les secondes en une seule requête POST.
+//! et flushées toutes les secondes, par lots bornés (voir `export_buffer`).
 //!
 //! Config lue depuis `AppState::config` (clé `"influxdb"` dans
 //! `app_config.json`). Le module attend silencieusement un `config:update`
 //! valide avant de démarrer l'envoi.
 
 
-use crate::export_buffer::{flush_once, Backoff, ExportBuffer, PointWriter};
+use crate::export_buffer::{flush_once, Backoff, ExportBuffer, PointWriter, WriteError};
 use crate::state::{AppState, BroadcastEvent};
 
 // ── Config structs ─────────────────────────────────────────────────────────
@@ -65,7 +65,7 @@ impl InfluxClient {
         }
     }
 
-    async fn write(&self, body: String) -> Result<(), String> {
+    async fn write(&self, body: String) -> Result<(), WriteError> {
         let mut req = self.http
             .post(&self.base_url)
             .timeout(std::time::Duration::from_secs(10))
@@ -73,18 +73,22 @@ impl InfluxClient {
         if let Some(auth) = &self.auth_header {
             req = req.header("Authorization", auth);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| WriteError::Other(e.to_string()))?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
+        } else if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            // Distingué des autres refus : le même lot serait refusé
+            // indéfiniment, il faut l'alléger, pas attendre.
+            Err(WriteError::TooLarge(format!("écriture refusée ({status})")))
         } else {
-            Err(format!("écriture refusée ({status})"))
+            Err(WriteError::Other(format!("écriture refusée ({status})")))
         }
     }
 }
 
 impl PointWriter for InfluxClient {
-    async fn write_points(&self, body: String) -> Result<(), String> {
+    async fn write_points(&self, body: String) -> Result<(), WriteError> {
         self.write(body).await
     }
 }
@@ -530,6 +534,108 @@ mod tests {
             "https://hub.exemple.fr/api/probes/13f1af69-6f84-41c5-a1c4-cf742b02b71d/write"
         );
         assert_eq!(client.auth_header.as_deref(), Some("Bearer jeton"));
+    }
+
+    /// Faux hub HTTP, au plus près d'un hub déjà déployé : il lit le corps,
+    /// répond 413 au-delà de `limit` octets et 204 sinon. Rend son adresse et
+    /// la taille de chaque corps reçu.
+    async fn fake_hub(limit: usize) -> (String, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sizes.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut conn = BufReader::new(socket);
+                    loop {
+                        let mut length = 0usize;
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if conn.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let mut body = vec![0u8; length];
+                        if conn.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        seen.lock().unwrap().push(length);
+                        let reply: &[u8] = if length > limit {
+                            b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 204 No Content\r\n\r\n"
+                        };
+                        if conn.get_mut().write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), sizes)
+    }
+
+    async fn client_for(url: &str) -> InfluxClient {
+        InfluxClient::for_hub(url, "p-1", "jeton", "PC".into(), &crate::hub::HubConfig::default(), None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_413_from_the_hub_is_reported_as_too_large() {
+        let (url, _) = fake_hub(2 * 1024 * 1024).await;
+        let client = client_for(&url).await;
+        let out = client.write_points("x".repeat(3 * 1024 * 1024)).await;
+        assert!(matches!(out, Err(WriteError::TooLarge(_))), "{out:?}");
+        // Les autres refus restent des pannes ordinaires, avec repli.
+        assert_eq!(client.write_points("ping a=1i 1".into()).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_full_buffer_drains_in_batches_through_a_hub_that_refuses_over_2_mib() {
+        // Le défaut constaté en production, de bout en bout : 100 000 points
+        // en tampon, un hub qui refuse tout corps de plus de 2 Mio.
+        let (url, sizes) = fake_hub(2 * 1024 * 1024).await;
+        let client = client_for(&url).await;
+        let mut buffer = ExportBuffer::new();
+        for i in 0..crate::export_buffer::MAX_POINTS as u64 {
+            let ts = 1_765_800_000_000_000_000u64 + i * 1_000_000;
+            buffer.push_at(
+                format!(
+                    "ping_latency,host=PC-ACCUEIL-01,ip=192.168.{}.{} latency_ms={}i,alive=true {ts}",
+                    i / 256 % 256,
+                    i % 256,
+                    i % 900
+                ),
+                ts,
+            );
+        }
+        let mut backoff = Backoff::new();
+
+        // Une tentative par seconde de la boucle d'envoi, horloge simulée.
+        let mut t = std::time::Instant::now();
+        let mut ticks = 0;
+        while !buffer.is_empty() && ticks < 600 {
+            flush_once(&client, &mut buffer, &mut backoff, t).await;
+            t += std::time::Duration::from_secs(1);
+            ticks += 1;
+        }
+
+        assert!(buffer.is_empty(), "{} points restent après {ticks} s", buffer.len());
+        assert!(ticks <= 30, "{ticks} s pour vider le tampon");
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes.iter().all(|s| *s <= crate::export_buffer::MAX_BATCH_BYTES), "{sizes:?}");
     }
 
     #[test]
