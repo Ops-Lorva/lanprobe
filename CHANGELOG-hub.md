@@ -10,6 +10,20 @@ Le format suit [Keep a Changelog](https://keepachangelog.com/), avec une section
 `### English` et `### Français` par version. Les versions antérieures à 1.6.0
 sont décrites dans les [releases GitHub](https://github.com/Ops-Lorva/lanprobe/releases).
 
+## [1.6.15] - 2026-12-15
+
+### English
+
+- **Fixed: a probe that had been offline for a long time stayed silent.** Its backlog, sent in one piece, was refused as too large (413) again and again. `/write` now accepts up to 32 MB.
+- **Fixed: a slow or stalled upload can no longer hold up the other probes.** A large body must arrive within 60 s (408 beyond), at most two large bodies are read at once, and small writes never wait behind them.
+- **Changed: the probe token is checked before the body is read.**
+
+### Français
+
+- **Corrigé : une sonde restée longtemps hors ligne restait muette.** Son retard, envoyé d'un bloc, était refusé comme trop gros (413) sans fin. `/write` accepte maintenant jusqu'à 32 Mo.
+- **Corrigé : un envoi lent ou figé ne bloque plus les autres sondes.** Un gros envoi doit arriver en 60 s (408 au-delà), deux gros envois au plus sont lus à la fois, et les petits n'attendent jamais derrière eux.
+- **Modifié : le jeton de la sonde est contrôlé avant la lecture de l'envoi.**
+
 ## [1.6.14] - 2026-11-16
 
 ### English
